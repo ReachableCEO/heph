@@ -1,4 +1,6 @@
 import type { Env } from '../../env'
+import { createLogger } from '../../lib/logger'
+import { clampPagination } from '../../lib/pagination'
 
 interface PagesFunction<E> {
   (context: {
@@ -26,11 +28,13 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
   const url = new URL(context.request.url)
 
   const status = url.searchParams.get('status')
-  const limit = parseInt(url.searchParams.get('limit') || '50')
-  const offset = parseInt(url.searchParams.get('offset') || '0')
+  const { limit, offset } = clampPagination(
+    url.searchParams.get('limit'),
+    url.searchParams.get('offset')
+  )
 
   let query =
-    'SELECT id, name, description, status, created_at, updated_at FROM projects WHERE user_id = ?'
+    'SELECT id, name, description, status, spec, created_at, updated_at FROM projects WHERE user_id = ?'
   const params: (string | number)[] = [user.id]
 
   if (status) {
@@ -56,14 +60,25 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
     .bind(...countParams)
     .first()
 
-  const projects = result.results.map((row) => ({
-    id: row.id,
-    name: row.name,
-    description: row.description,
-    status: row.status,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  }))
+  const projects = result.results.map((row) => {
+    let spec = null
+    if (row.spec) {
+      try {
+        spec = typeof row.spec === 'string' ? JSON.parse(row.spec) : row.spec
+      } catch {
+        // Ignore parse errors
+      }
+    }
+    return {
+      id: row.id,
+      name: row.name,
+      description: row.description,
+      status: row.status,
+      spec,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }
+  })
 
   return Response.json({
     projects,
@@ -92,7 +107,10 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       return Response.json({ error: 'Name must be 100 characters or less' }, { status: 400 })
     }
     if (description.length > 2000) {
-      return Response.json({ error: 'Description must be 2000 characters or less' }, { status: 400 })
+      return Response.json(
+        { error: 'Description must be 2000 characters or less' },
+        { status: 400 }
+      )
     }
 
     const id = crypto.randomUUID().replace(/-/g, '')
@@ -131,7 +149,10 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       { status: 201 }
     )
   } catch (error) {
-    console.error('Create project error:', error)
+    const logger = createLogger(env)
+    await logger.error('project', 'Create project error', {
+      error: error instanceof Error ? error.message : String(error),
+    })
     return Response.json({ error: 'Failed to create project' }, { status: 500 })
   }
 }

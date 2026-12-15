@@ -1,302 +1,84 @@
 /**
  * Firmware Stage View
  *
- * AI-powered firmware generation with Monaco editor, manual download/upload workflow.
- * Compile server integration is planned for Phase 6 - currently using manual PlatformIO workflow.
+ * AI-powered firmware generation with Monaco editor and cloud compilation via PlatformIO service.
+ *
+ * Uses LangGraph nodes via /api/langgraph/invoke/* for all LLM calls:
+ * - firmware_generate: Generate firmware from spec
+ * - firmware_modify: Modify firmware with chat
  */
 
-import { useState, useCallback, useRef, useEffect } from 'react'
+import { useState, useCallback, useEffect } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import Editor from '@monaco-editor/react'
 import JSZip from 'jszip'
-import {
-  Code,
-  ArrowRight,
-  Upload,
-  FileCode,
-  FolderCode,
-  Loader2,
-  Check,
-  X,
-  Sparkles,
-  FileArchive,
-  ChevronRight,
-  ChevronDown,
-  MessageSquare,
-  Send,
-} from 'lucide-react'
-import { clsx } from 'clsx'
+import { useNavigate } from 'react-router-dom'
 import { useWorkspaceContext } from '@/components/workspace/WorkspaceLayout'
-import { StageCompletionSummary } from '@/components/workspace/StageCompletionSummary'
-import { llm } from '@/services/llm'
+import { logger } from '@/lib/logger'
+import { invokeLangGraphNode, BreakpointCancelledError } from '@/services/langgraph/invoke'
+import { useAuthStore } from '@/stores/auth'
+import { runOrchestratorNode } from '@/services/langgraph/orchestrator-runner'
+import { useVibeAutomation } from '@/hooks/useVibeAutomation'
+import type { FirmwareProject } from '@/prompts/firmware'
 import {
-  FIRMWARE_SYSTEM_PROMPT,
-  buildFirmwarePrompt,
-  buildFirmwareModificationPrompt,
-  buildFirmwareInputFromSpec,
-  type FirmwareProject,
-} from '@/prompts/firmware'
+  BuildPanel,
+  EditorPanel,
+  FileTreePanel,
+  FirmwareHeader,
+  FlashModal,
+  FooterActions,
+  NotReadyState,
+  type CompileResult,
+  type FileNode,
+  type UploadedBinary,
+  STARTER_TEMPLATE,
+  flattenFiles,
+  buildFileTree,
+  findNode,
+  updateFileContent as updateFileContentInTree,
+  getFilesForSave,
+  generateReadme,
+} from '@/components/firmware'
+import { isWebSerialSupported } from '@/services/webserial-flash'
 
-interface FileNode {
-  name: string
-  path: string
-  type: 'file' | 'folder'
-  children?: FileNode[]
-  content?: string
-  language?: string
-}
+// =============================================================================
+// LangGraph API Response Types
+// =============================================================================
 
-// Default starter template when no firmware has been generated yet
-const STARTER_TEMPLATE: FileNode[] = [
-  {
-    name: 'platformio.ini',
-    path: 'platformio.ini',
-    type: 'file',
-    language: 'ini',
-    content: `; PlatformIO Project Configuration
-; PHAESTUS Generated - Customize and compile locally
-
-[env:esp32c6]
-platform = espressif32
-board = esp32-c6-devkitm-1
-framework = arduino
-monitor_speed = 115200
-
-; Uncomment to add libraries
-; lib_deps =
-;     adafruit/Adafruit BME280 Library
-;     fastled/FastLED
-
-build_flags =
-    -DCORE_DEBUG_LEVEL=3
-`,
-  },
-  {
-    name: 'include',
-    path: 'include',
-    type: 'folder',
-    children: [
-      {
-        name: 'config.h',
-        path: 'include/config.h',
-        type: 'file',
-        language: 'cpp',
-        content: `#ifndef CONFIG_H
-#define CONFIG_H
-
-// ============================================
-// PIN DEFINITIONS
-// ============================================
-#define PIN_LED         8      // Built-in LED
-#define PIN_BUTTON      9      // User button (optional)
-
-// I2C Bus
-#define PIN_SDA         6
-#define PIN_SCL         7
-
-// ============================================
-// CONFIGURATION
-// ============================================
-#define WIFI_SSID       "your_ssid"
-#define WIFI_PASS       "your_password"
-#define DEVICE_NAME     "phaestus-device"
-
-// Timing
-#define LOOP_INTERVAL_MS  1000
-
-// Debug
-#define DEBUG_ENABLED   1
-
-#if DEBUG_ENABLED
-  #define DEBUG_PRINT(x) Serial.print(x)
-  #define DEBUG_PRINTLN(x) Serial.println(x)
-#else
-  #define DEBUG_PRINT(x)
-  #define DEBUG_PRINTLN(x)
-#endif
-
-#endif // CONFIG_H
-`,
-      },
-    ],
-  },
-  {
-    name: 'src',
-    path: 'src',
-    type: 'folder',
-    children: [
-      {
-        name: 'main.cpp',
-        path: 'src/main.cpp',
-        type: 'file',
-        language: 'cpp',
-        content: `/**
- * PHAESTUS Generated Firmware
- * Target: ESP32-C6
- * Framework: Arduino
- */
-
-#include <Arduino.h>
-#include "config.h"
-
-void setup() {
-    Serial.begin(115200);
-    delay(1000);
-
-    Serial.println("=================================");
-    Serial.println("PHAESTUS Device Starting...");
-    Serial.println("=================================");
-
-    // Initialize LED
-    pinMode(PIN_LED, OUTPUT);
-    digitalWrite(PIN_LED, LOW);
-
-    Serial.println("Setup complete!");
-}
-
-void loop() {
-    static unsigned long lastBlink = 0;
-    static bool ledState = false;
-
-    // Blink LED every second
-    if (millis() - lastBlink >= LOOP_INTERVAL_MS) {
-        lastBlink = millis();
-        ledState = !ledState;
-        digitalWrite(PIN_LED, ledState);
-        DEBUG_PRINTLN(ledState ? "LED ON" : "LED OFF");
-    }
-}
-`,
-      },
-    ],
-  },
-]
-
-function flattenFiles(nodes: FileNode[]): { path: string; content: string }[] {
-  const result: { path: string; content: string }[] = []
-  for (const node of nodes) {
-    if (node.type === 'file' && node.content) {
-      result.push({ path: node.path, content: node.content })
-    }
-    if (node.children) {
-      result.push(...flattenFiles(node.children))
-    }
+interface FirmwareGenerateResponse {
+  output: {
+    files: Array<{
+      path: string
+      content: string
+      language?: string
+      type?: 'cpp' | 'h' | 'ini' | 'json'
+    }>
+    dependencies?: string[]
+    notes?: string
   }
-  return result
+  nodeId: string
 }
 
-function buildFileTree(files: FirmwareProject['files']): FileNode[] {
-  const root: FileNode[] = []
-
-  for (const file of files) {
-    const parts = file.path.split('/')
-    let current = root
-
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i]
-      const isLast = i === parts.length - 1
-
-      if (isLast) {
-        current.push({
-          name: part,
-          path: file.path,
-          type: 'file',
-          content: file.content,
-          language: file.language === 'h' ? 'cpp' : file.language === 'ini' ? 'ini' : 'cpp',
-        })
-      } else {
-        let folder = current.find((n) => n.name === part && n.type === 'folder')
-        if (!folder) {
-          folder = {
-            name: part,
-            path: parts.slice(0, i + 1).join('/'),
-            type: 'folder',
-            children: [],
-          }
-          current.push(folder)
-        }
-        current = folder.children!
-      }
-    }
+interface FirmwareModifyResponse {
+  output: {
+    files: Array<{
+      path: string
+      content: string
+      language?: string
+      type?: 'cpp' | 'h' | 'ini' | 'json'
+    }>
+    changesApplied: string[]
+    notes?: string
   }
-
-  return root
-}
-
-interface FileTreeItemProps {
-  node: FileNode
-  depth: number
-  selectedPath: string | null
-  expandedFolders: Set<string>
-  onSelect: (node: FileNode) => void
-  onToggleFolder: (path: string) => void
-}
-
-function FileTreeItem({
-  node,
-  depth,
-  selectedPath,
-  expandedFolders,
-  onSelect,
-  onToggleFolder,
-}: FileTreeItemProps) {
-  const isExpanded = expandedFolders.has(node.path)
-  const isSelected = selectedPath === node.path
-
-  if (node.type === 'folder') {
-    return (
-      <div>
-        <button
-          onClick={() => onToggleFolder(node.path)}
-          className={clsx(
-            'w-full flex items-center gap-1.5 px-2 py-1 text-sm text-left hover:bg-surface-800 rounded transition-colors',
-            'text-steel-dim hover:text-steel'
-          )}
-          style={{ paddingLeft: `${8 + depth * 12}px` }}
-        >
-          {isExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
-          <FolderCode className="w-4 h-4 text-copper" strokeWidth={1.5} />
-          <span>{node.name}</span>
-        </button>
-        {isExpanded && node.children && (
-          <div>
-            {node.children.map((child) => (
-              <FileTreeItem
-                key={child.path}
-                node={child}
-                depth={depth + 1}
-                selectedPath={selectedPath}
-                expandedFolders={expandedFolders}
-                onSelect={onSelect}
-                onToggleFolder={onToggleFolder}
-              />
-            ))}
-          </div>
-        )}
-      </div>
-    )
-  }
-
-  return (
-    <button
-      onClick={() => onSelect(node)}
-      className={clsx(
-        'w-full flex items-center gap-1.5 px-2 py-1 text-sm text-left rounded transition-colors',
-        isSelected
-          ? 'bg-copper/20 text-copper'
-          : 'text-steel-dim hover:text-steel hover:bg-surface-800'
-      )}
-      style={{ paddingLeft: `${20 + depth * 12}px` }}
-    >
-      <FileCode className="w-4 h-4" strokeWidth={1.5} />
-      <span>{node.name}</span>
-    </button>
-  )
+  nodeId: string
 }
 
 export function FirmwareStageView() {
   const { project } = useWorkspaceContext()
+  const navigate = useNavigate()
   const queryClient = useQueryClient()
+  const { user } = useAuthStore()
+  const controlMode = user?.controlMode || 'fix_it'
+  const isVibeMode = controlMode === 'vibe_it'
 
   // File tree state
   const [fileTree, setFileTree] = useState<FileNode[]>(STARTER_TEMPLATE)
@@ -305,6 +87,7 @@ export function FirmwareStageView() {
 
   // Editor state
   const [editorContent, setEditorContent] = useState<string>('')
+  const [isDirty, setIsDirty] = useState(false)
 
   // Generation state
   const [isGenerating, setIsGenerating] = useState(false)
@@ -316,11 +99,40 @@ export function FirmwareStageView() {
   const [isModifying, setIsModifying] = useState(false)
 
   // Upload state
-  const [uploadedBinary, setUploadedBinary] = useState<{ name: string; size: number } | null>(null)
-  const fileInputRef = useRef<HTMLInputElement>(null)
+  const [uploadedBinary, setUploadedBinary] = useState<UploadedBinary | null>(null)
+
+  // Compile state
+  const [isCompiling, setIsCompiling] = useState(false)
+  const [compileResult, setCompileResult] = useState<CompileResult | null>(null)
+  const [selectedBoard, setSelectedBoard] = useState('esp32-c6-devkitc-1')
+  const [showVibePostCompileSplash, setShowVibePostCompileSplash] = useState(false)
+
+  // Flash state
+  const [showFlashModal, setShowFlashModal] = useState(false)
+  const [isFlashing, setIsFlashing] = useState(false)
+  const webSerialSupported = isWebSerialSupported()
 
   const spec = project?.spec
   const enclosureComplete = spec?.stages?.enclosure?.status === 'complete'
+
+  const invokeFirmwareNode = useCallback(
+    async (nodeName: string, input: Record<string, unknown>) => {
+      if (isVibeMode) {
+        return runOrchestratorNode({
+          nodeName,
+          input,
+          projectId: project?.id,
+        })
+      }
+
+      return invokeLangGraphNode({
+        nodeName,
+        input,
+        projectId: project?.id,
+      })
+    },
+    [isVibeMode, project?.id]
+  )
 
   // Load saved firmware from project spec
   useEffect(() => {
@@ -350,27 +162,117 @@ export function FirmwareStageView() {
     }
   }, [fileTree, selectedFile])
 
-  function findNode(nodes: FileNode[], path: string): FileNode | null {
-    for (const node of nodes) {
-      if (node.path === path) return node
-      if (node.children) {
-        const found = findNode(node.children, path)
-        if (found) return found
+  // Fetch latest project spec to avoid overwriting concurrent edits
+  const loadLatestSpec = useCallback(async () => {
+    if (!project?.id) throw new Error('Project is required')
+    const res = await fetch(`/api/projects/${project.id}`)
+    if (!res.ok) throw new Error('Failed to load latest project state')
+    const data = (await res.json()) as { project?: { spec?: Record<string, unknown> | null } }
+    return (data.project?.spec || {}) as Record<string, unknown>
+  }, [project?.id])
+
+  // Save firmware to project
+  const saveMutation = useMutation({
+    mutationFn: async (files: FirmwareProject['files']) => {
+      const latestSpec = await loadLatestSpec()
+
+      // Convert files to match FirmwareFile schema (cpp | c | h | json)
+      const firmwareFiles = files.map((f) => ({
+        path: f.path,
+        content: f.content,
+        language: f.language === 'ini' ? 'json' : f.language, // Map ini to json for storage
+      }))
+
+      // Update firmware artifacts
+      latestSpec.firmware = {
+        files: firmwareFiles as {
+          path: string
+          content: string
+          language: 'cpp' | 'c' | 'h' | 'json'
+        }[],
+        buildStatus: 'pending',
       }
-    }
-    return null
-  }
+
+      // Update stage status
+      const stages = (latestSpec.stages as Record<string, unknown> | undefined) || {
+        spec: { status: 'complete' },
+        pcb: { status: 'complete' },
+        enclosure: { status: 'complete' },
+        firmware: { status: 'pending' },
+        export: { status: 'pending' },
+      }
+      ;(stages as Record<string, unknown>).firmware = {
+        status: 'complete',
+        completedAt: new Date().toISOString(),
+      }
+      latestSpec.stages = stages
+
+      const response = await fetch(`/api/projects/${project?.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ spec: latestSpec }),
+      })
+
+      if (!response.ok) throw new Error('Failed to save firmware')
+      return response.json()
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['project', project?.id] })
+    },
+  })
+
+  const completeFirmwareStage = useCallback(async () => {
+    if (!project?.id) return false
+
+    const latestSpec = await loadLatestSpec()
+    const stages = (latestSpec.stages as Record<string, unknown> | undefined) || {}
+
+    const res = await fetch(`/api/projects/${project.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        spec: {
+          ...latestSpec,
+          stages: {
+            ...stages,
+            firmware: {
+              status: 'complete',
+              completedAt: new Date().toISOString(),
+            },
+          },
+        },
+      }),
+    })
+
+    if (!res.ok) return false
+
+    queryClient.invalidateQueries({ queryKey: ['project', project.id] })
+    queryClient.invalidateQueries({ queryKey: ['projects'] })
+    return true
+  }, [project?.id, loadLatestSpec, queryClient])
 
   const handleSelectFile = useCallback(
-    (node: FileNode) => {
-      // Save current file first
-      if (selectedFile && editorContent !== selectedFile.content) {
-        updateFileContent(selectedFile.path, editorContent)
+    async (node: FileNode) => {
+      // Save current file first if dirty
+      if (selectedFile && isDirty && editorContent !== selectedFile.content) {
+        // Update local state
+        setFileTree((prev) => updateFileContentInTree(prev, selectedFile.path, editorContent))
+
+        // Save to server with updated content
+        const filesToSave = getFilesForSave(fileTree, selectedFile.path, editorContent)
+        try {
+          await saveMutation.mutateAsync(filesToSave)
+        } catch (err) {
+          logger.firmware('Failed to auto-save firmware', { error: err })
+          // Continue with file switch even if save failed - data is in local state
+        }
       }
+
       setSelectedFile(node)
       setEditorContent(node.content || '')
+      setIsDirty(false)
     },
-    [selectedFile, editorContent]
+    [selectedFile, editorContent, isDirty, fileTree, saveMutation]
   )
 
   const handleToggleFolder = useCallback((path: string) => {
@@ -385,87 +287,14 @@ export function FirmwareStageView() {
     })
   }, [])
 
-  function updateFileContent(path: string, content: string) {
-    setFileTree((prev) => {
-      const update = (nodes: FileNode[]): FileNode[] => {
-        return nodes.map((node) => {
-          if (node.path === path) {
-            return { ...node, content }
-          }
-          if (node.children) {
-            return { ...node, children: update(node.children) }
-          }
-          return node
-        })
-      }
-      return update(prev)
-    })
-  }
-
   const handleEditorChange = useCallback((value: string | undefined) => {
     if (value !== undefined) {
       setEditorContent(value)
+      setIsDirty(true)
     }
   }, [])
 
-  // Save firmware to project
-  const saveMutation = useMutation({
-    mutationFn: async (files: FirmwareProject['files']) => {
-      const spec = project?.spec || {
-        description: '',
-        feasibility: null,
-        openQuestions: [],
-        decisions: [],
-        blueprints: [],
-        selectedBlueprint: null,
-        finalSpec: null,
-      }
-
-      // Convert files to match FirmwareFile schema (cpp | c | h | json)
-      const firmwareFiles = files.map((f) => ({
-        path: f.path,
-        content: f.content,
-        language: f.language === 'ini' ? 'json' : f.language, // Map ini to json for storage
-      }))
-
-      // Update firmware artifacts
-      spec.firmware = {
-        files: firmwareFiles as {
-          path: string
-          content: string
-          language: 'cpp' | 'c' | 'h' | 'json'
-        }[],
-        buildStatus: 'pending',
-      }
-
-      // Update stage status
-      spec.stages = spec.stages || {
-        spec: { status: 'complete' },
-        pcb: { status: 'complete' },
-        enclosure: { status: 'complete' },
-        firmware: { status: 'pending' },
-        export: { status: 'pending' },
-      }
-      spec.stages.firmware = {
-        status: 'complete',
-        completedAt: new Date().toISOString(),
-      }
-
-      const response = await fetch(`/api/projects/${project?.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ spec }),
-      })
-
-      if (!response.ok) throw new Error('Failed to save firmware')
-      return response.json()
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['project', project?.id] })
-    },
-  })
-
-  // Generate firmware with LLM
+  // Generate firmware using LangGraph firmware_generate node
   const handleGenerate = async () => {
     if (!project) return
 
@@ -473,55 +302,46 @@ export function FirmwareStageView() {
     setGenerationError(null)
 
     try {
-      const input = buildFirmwareInputFromSpec(
-        project.name || 'PHAESTUS Project',
-        project.description || '',
-        project.spec?.finalSpec || undefined,
-        project.spec?.pcb
-      )
+      // Empty input - all context from @variables
+      // Uses @projectName, @description, @finalSpec, @pcb.placedBlocks, @pcb.netList in system prompt
+      const genData = await invokeFirmwareNode('firmware_generate', {})
 
-      const response = await llm.chat({
-        messages: [
-          { role: 'system', content: FIRMWARE_SYSTEM_PROMPT },
-          { role: 'user', content: buildFirmwarePrompt(input) },
-        ],
-        temperature: 0.3,
-        projectId: project.id,
-      })
+      const result = genData.output as FirmwareGenerateResponse['output']
 
-      // Extract JSON from response
-      const jsonMatch = response.content.match(/\{[\s\S]*\}/)
-      if (!jsonMatch) {
-        throw new Error('No JSON found in LLM response')
-      }
-
-      const result = JSON.parse(jsonMatch[0]) as FirmwareProject
       if (!result.files || result.files.length === 0) {
         throw new Error('No files generated')
       }
 
-      const tree = buildFileTree(result.files)
+      // Transform to FirmwareProject format
+      const firmwareFiles: FirmwareProject['files'] = result.files.map((f) => ({
+        path: f.path,
+        content: f.content,
+        language: (f.language || f.type || 'cpp') as 'cpp' | 'h' | 'ini' | 'json',
+      }))
+
+      const tree = buildFileTree(firmwareFiles)
       setFileTree(tree)
       setSelectedFile(null) // Reset selection
+      setIsDirty(false)
 
       // Save to project
-      await saveMutation.mutateAsync(result.files)
+      await saveMutation.mutateAsync(firmwareFiles)
     } catch (error) {
-      console.error('Firmware generation failed:', error)
-      setGenerationError(error instanceof Error ? error.message : 'Generation failed')
+      if (error instanceof BreakpointCancelledError) {
+        setGenerationError('Generation cancelled at debug breakpoint')
+      } else {
+        logger.firmware('Firmware generation failed', { error })
+        setGenerationError(error instanceof Error ? error.message : 'Generation failed')
+      }
     } finally {
       setIsGenerating(false)
     }
   }
 
-  // Modify firmware with chat
-  const handleModify = async () => {
-    if (!project || !chatInput.trim()) return
+  const applyFirmwareModification = useCallback(
+    async (request: string): Promise<boolean> => {
+      if (!project || !request.trim()) return false
 
-    setIsModifying(true)
-    setGenerationError(null)
-
-    try {
       const currentFiles: FirmwareProject['files'] = flattenFiles(fileTree).map((f) => ({
         path: f.path,
         content: f.content,
@@ -532,32 +352,14 @@ export function FirmwareStageView() {
           | 'json',
       }))
 
-      const input = buildFirmwareInputFromSpec(
-        project.name || 'PHAESTUS Project',
-        project.description || '',
-        project.spec?.finalSpec || undefined,
-        project.spec?.pcb
-      )
-
-      const response = await llm.chat({
-        messages: [
-          { role: 'system', content: FIRMWARE_SYSTEM_PROMPT },
-          {
-            role: 'user',
-            content: buildFirmwareModificationPrompt(currentFiles, chatInput, input),
-          },
-        ],
-        temperature: 0.3,
-        projectId: project.id,
+      // Only runtime inputs - files and modification request
+      // Project context accessed via @finalSpec, @pcb.netList in system prompt
+      const modifyData = await invokeFirmwareNode('firmware_modify', {
+        currentFiles,
+        request,
       })
 
-      // Extract JSON from response
-      const jsonMatch = response.content.match(/\{[\s\S]*\}/)
-      if (!jsonMatch) {
-        throw new Error('No JSON found in LLM response')
-      }
-
-      const result = JSON.parse(jsonMatch[0]) as FirmwareProject
+      const result = modifyData.output as FirmwareModifyResponse['output']
       if (!result.files || result.files.length === 0) {
         throw new Error('No files in response')
       }
@@ -591,11 +393,27 @@ export function FirmwareStageView() {
           | 'json',
       }))
       await saveMutation.mutateAsync(allFiles)
+      setIsDirty(false)
+      return true
+    },
+    [fileTree, invokeFirmwareNode, project, saveMutation, selectedFile]
+  )
 
-      setChatInput('')
-      setShowChat(false)
+  // Modify firmware using LangGraph firmware_modify node
+  const handleModify = async () => {
+    if (!project || !chatInput.trim()) return
+
+    setIsModifying(true)
+    setGenerationError(null)
+
+    try {
+      const modified = await applyFirmwareModification(chatInput)
+      if (modified) {
+        setChatInput('')
+        setShowChat(false)
+      }
     } catch (error) {
-      console.error('Firmware modification failed:', error)
+      logger.firmware('Firmware modification failed', { error })
       setGenerationError(error instanceof Error ? error.message : 'Modification failed')
     } finally {
       setIsModifying(false)
@@ -606,7 +424,7 @@ export function FirmwareStageView() {
   const handleDownloadSource = async () => {
     // Save current editor changes first
     if (selectedFile && editorContent !== selectedFile.content) {
-      updateFileContent(selectedFile.path, editorContent)
+      setFileTree((prev) => updateFileContentInTree(prev, selectedFile.path, editorContent))
     }
 
     const zip = new JSZip()
@@ -617,41 +435,7 @@ export function FirmwareStageView() {
     }
 
     // Add README with build instructions
-    zip.file(
-      'README.md',
-      `# ${project?.name || 'PHAESTUS'} Firmware
-
-Generated by PHAESTUS Hardware Design Platform
-
-## Building with PlatformIO
-
-1. Install PlatformIO: https://platformio.org/install
-2. Open this folder in VS Code with PlatformIO extension
-3. Click "Build" in the PlatformIO toolbar
-4. Click "Upload" to flash to your ESP32-C6
-
-## Manual Build
-
-\`\`\`bash
-# Install PlatformIO CLI
-pip install platformio
-
-# Build
-cd ${project?.name?.toLowerCase().replace(/\s+/g, '-') || 'firmware'}
-pio run
-
-# Upload to device
-pio run -t upload
-\`\`\`
-
-## Binary Output
-
-After building, find the binary at:
-\`.pio/build/esp32c6/firmware.bin\`
-
-Upload this .bin file back to PHAESTUS for distribution.
-`
-    )
+    zip.file('README.md', generateReadme(project?.name || 'PHAESTUS'))
 
     const blob = await zip.generateAsync({ type: 'blob' })
     const url = URL.createObjectURL(blob)
@@ -682,221 +466,288 @@ Upload this .bin file back to PHAESTUS for distribution.
     // For now, just acknowledge the upload
   }
 
+  const runCompile = useCallback(async (): Promise<CompileResult> => {
+    // Gather all files from the file tree
+    const files = flattenFiles(fileTree).map((f) => ({
+      path: f.path,
+      content: f.content,
+    }))
+
+    // Include current editor content if it has unsaved changes
+    if (selectedFile && editorContent !== selectedFile.content) {
+      const existingIndex = files.findIndex((f) => f.path === selectedFile.path)
+      if (existingIndex >= 0) {
+        files[existingIndex].content = editorContent
+      }
+    }
+
+    logger.firmware('Starting compilation', { board: selectedBoard, fileCount: files.length })
+
+    const response = await fetch('/api/firmware/compile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        files,
+        board: selectedBoard,
+        framework: 'arduino',
+      }),
+    })
+
+    // Guard against non-JSON error responses (HTML error pages, plain text, etc.)
+    const contentType = response.headers.get('content-type') || ''
+    if (!contentType.includes('application/json')) {
+      const text = await response.text()
+      return {
+        success: false,
+        error:
+          response.status === 524
+            ? 'Compilation timed out. The service may be waking up — try again in a moment.'
+            : `Compilation service error (HTTP ${response.status})`,
+        buildOutput: text.slice(0, 1000),
+      } as CompileResult
+    }
+
+    return (await response.json()) as CompileResult
+  }, [editorContent, fileTree, selectedBoard, selectedFile])
+
+  // Compile firmware via PlatformIO service
+  const handleCompile = useCallback(async (): Promise<CompileResult> => {
+    setIsCompiling(true)
+    setCompileResult(null)
+    setGenerationError(null)
+
+    try {
+      const result = await runCompile()
+      setCompileResult(result)
+
+      if (result.success && result.firmware) {
+        logger.firmware('Compilation succeeded', {
+          firmwareSize: result.firmwareSize,
+          duration: result.duration,
+        })
+      } else {
+        logger.firmware('Compilation failed', { error: result.error })
+      }
+
+      return result
+    } catch (error) {
+      logger.firmware('Compile request failed', { error })
+      const failedResult: CompileResult = {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to connect to compile service',
+        buildOutput: '',
+      }
+      setCompileResult(failedResult)
+      return failedResult
+    } finally {
+      setIsCompiling(false)
+    }
+  }, [runCompile])
+
+  // Download compiled binary
+  const handleDownloadBinary = () => {
+    if (!compileResult?.firmware) return
+
+    // Decode base64 firmware to binary
+    const binaryStr = atob(compileResult.firmware)
+    const bytes = new Uint8Array(binaryStr.length)
+    for (let i = 0; i < binaryStr.length; i++) {
+      bytes[i] = binaryStr.charCodeAt(i)
+    }
+
+    const blob = new Blob([bytes], { type: 'application/octet-stream' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${project?.name?.toLowerCase().replace(/\s+/g, '-') || 'firmware'}.bin`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  // Open flash modal
+  const handleFlashToDevice = () => {
+    if (!compileResult?.firmware) return
+    setShowFlashModal(true)
+  }
+
+  const handleContinueToExport = useCallback(async () => {
+    if (!project?.id) return
+    setShowVibePostCompileSplash(false)
+    const completed = await completeFirmwareStage()
+    if (completed) {
+      navigate(`/project/${project.id}/export`)
+    }
+  }, [completeFirmwareStage, navigate, project?.id])
+
+  // Vibe mode: auto-generate, auto-compile, auto-fix compile failures, then advance.
+  useVibeAutomation({
+    enabled: isVibeMode && enclosureComplete && !!project?.id,
+    key: `firmware:${project?.id}`,
+    run: async (signal) => {
+      if (!project?.id) return
+
+      const hasGeneratedFirmware = (project.spec?.firmware?.files?.length || 0) > 0
+      if (!hasGeneratedFirmware) {
+        await handleGenerate()
+        if (signal.aborted) return
+      }
+
+      let result = await handleCompile()
+      let attempts = 0
+
+      while (!result.success && attempts < 3 && !signal.aborted) {
+        attempts++
+        const compileErrorContext = [
+          'Fix all compilation errors in the firmware.',
+          `Attempt: ${attempts}`,
+          `Compiler error: ${result.error || 'Unknown error'}`,
+          `Build output:\n${result.buildOutput || 'No build output available'}`,
+        ].join('\n\n')
+
+        setIsModifying(true)
+        try {
+          const modified = await applyFirmwareModification(compileErrorContext)
+          if (!modified) break
+        } finally {
+          setIsModifying(false)
+        }
+
+        result = await handleCompile()
+      }
+
+      if (!result.success || signal.aborted) {
+        return
+      }
+      setShowVibePostCompileSplash(true)
+    },
+    onError: (error) => {
+      logger.firmware('Vibe firmware automation failed', { error })
+    },
+  })
+
   if (!enclosureComplete) {
-    return (
-      <div className="flex-1 flex items-center justify-center p-8">
-        <div className="text-center max-w-md">
-          <div className="w-16 h-16 rounded-full bg-surface-800 flex items-center justify-center mx-auto mb-4">
-            <Code className="w-8 h-8 text-surface-500" strokeWidth={1.5} />
-          </div>
-          <h2 className="text-xl font-semibold text-steel mb-2">Firmware Development</h2>
-          <p className="text-steel-dim mb-4">
-            Complete the enclosure stage first. Firmware will be generated based on your hardware
-            configuration and pin assignments.
-          </p>
-          <div className="flex items-center justify-center gap-2 text-sm text-surface-500">
-            <span>Generate Enclosure</span>
-            <ArrowRight className="w-4 h-4" />
-            <span>Write Firmware</span>
-          </div>
-        </div>
-      </div>
-    )
+    return <NotReadyState />
   }
 
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
       {/* Header */}
-      <div className="flex-none flex-shrink-0 px-6 py-4 border-b border-surface-700 bg-surface-900">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-lg font-semibold text-steel mb-0.5">Firmware Development</h2>
-            <p className="text-steel-dim text-sm">
-              Edit, download, and compile firmware for your ESP32-C6
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            {uploadedBinary && (
-              <div className="flex items-center gap-2 px-3 py-1.5 bg-emerald-500/10 border border-emerald-500/30 rounded text-emerald-400 text-sm">
-                <Check className="w-4 h-4" />
-                {uploadedBinary.name} ({(uploadedBinary.size / 1024).toFixed(1)} KB)
-              </div>
-            )}
-            <button
-              onClick={handleGenerate}
-              disabled={isGenerating}
-              className="flex items-center gap-2 px-3 py-1.5 text-sm font-medium text-ash bg-copper hover:bg-copper-light disabled:opacity-50 rounded transition-colors"
-            >
-              {isGenerating ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  Generating...
-                </>
-              ) : (
-                <>
-                  <Sparkles className="w-4 h-4" />
-                  Generate Firmware
-                </>
-              )}
-            </button>
-            <button
-              onClick={() => setShowChat(!showChat)}
-              className={clsx(
-                'flex items-center gap-2 px-3 py-1.5 text-sm font-medium rounded transition-colors',
-                showChat
-                  ? 'bg-copper/20 text-copper'
-                  : 'text-steel bg-surface-800 hover:bg-surface-700 border border-surface-600'
-              )}
-            >
-              <MessageSquare className="w-4 h-4" />
-              Modify
-            </button>
-          </div>
-        </div>
-
-        {/* Error display */}
-        {generationError && (
-          <div className="mt-3 flex items-center gap-2 px-3 py-2 bg-red-500/10 border border-red-500/30 rounded text-red-400 text-sm">
-            <X className="w-4 h-4 flex-shrink-0" />
-            {generationError}
-          </div>
-        )}
-
-        {/* Chat input */}
-        {showChat && (
-          <div className="mt-4 flex gap-2">
-            <input
-              type="text"
-              value={chatInput}
-              onChange={(e) => setChatInput(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && !isModifying && handleModify()}
-              placeholder="Describe what you want to change... (e.g., 'add WiFi reconnection logic', 'use FastLED instead of NeoPixel')"
-              className="flex-1 px-3 py-2 bg-surface-800 border border-surface-600 rounded text-steel placeholder:text-surface-500 text-sm focus:outline-none focus:border-copper"
-            />
-            <button
-              onClick={handleModify}
-              disabled={isModifying || !chatInput.trim()}
-              className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-ash bg-copper hover:bg-copper-light disabled:opacity-50 rounded transition-colors"
-            >
-              {isModifying ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Send className="w-4 h-4" />
-              )}
-              Apply
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* Previous stage summary - show enclosure completion */}
-      {spec?.stages?.enclosure?.status === 'complete' && spec?.enclosure && (
-        <div className="px-4 pt-4 flex-none">
-          <StageCompletionSummary
-            stage="enclosure"
-            spec={spec}
-            projectId={project?.id || ''}
-            isExpanded={false}
-            currentStage="firmware"
-          />
-        </div>
-      )}
+      <FirmwareHeader
+        spec={spec || null}
+        projectId={project?.id || ''}
+        uploadedBinary={uploadedBinary}
+        isGenerating={isGenerating}
+        generationError={generationError}
+        showChat={showChat}
+        chatInput={chatInput}
+        isModifying={isModifying}
+        hasFirmwareFiles={!!spec?.firmware?.files?.length}
+        onGenerate={handleGenerate}
+        onToggleChat={() => setShowChat(!showChat)}
+        onChatInputChange={setChatInput}
+        onModify={handleModify}
+        onComplete={() => {
+          queryClient.invalidateQueries({ queryKey: ['project', project?.id] })
+          queryClient.invalidateQueries({ queryKey: ['projects'] })
+          if (isVibeMode && project?.id) {
+            navigate(`/project/${project.id}/export`)
+          }
+        }}
+      />
 
       {/* Main content */}
       <div className="flex-1 flex min-h-0">
         {/* File tree */}
-        <div className="w-56 flex-none border-r border-surface-700 bg-surface-900 flex flex-col">
-          <div className="px-3 py-2 border-b border-surface-700">
-            <h3 className="text-xs font-medium text-steel-dim uppercase tracking-wide">Files</h3>
-          </div>
-          <div className="flex-1 py-2 overflow-auto">
-            {fileTree.map((node) => (
-              <FileTreeItem
-                key={node.path}
-                node={node}
-                depth={0}
-                selectedPath={selectedFile?.path || null}
-                expandedFolders={expandedFolders}
-                onSelect={handleSelectFile}
-                onToggleFolder={handleToggleFolder}
-              />
-            ))}
-          </div>
-        </div>
+        <FileTreePanel
+          fileTree={fileTree}
+          selectedPath={selectedFile?.path || null}
+          expandedFolders={expandedFolders}
+          onSelectFile={handleSelectFile}
+          onToggleFolder={handleToggleFolder}
+        />
 
         {/* Editor */}
-        <div className="flex-1 flex flex-col min-w-0">
-          {selectedFile ? (
-            <>
-              <div className="flex-none px-4 py-2 border-b border-surface-700 bg-surface-800">
-                <div className="flex items-center gap-2 text-sm">
-                  <FileCode className="w-4 h-4 text-steel-dim" strokeWidth={1.5} />
-                  <span className="text-steel">{selectedFile.path}</span>
-                </div>
-              </div>
-              <div className="flex-1 min-h-0">
-                <Editor
-                  height="100%"
-                  language={selectedFile.language || 'cpp'}
-                  value={editorContent}
-                  onChange={handleEditorChange}
-                  theme="vs-dark"
-                  options={{
-                    minimap: { enabled: false },
-                    fontSize: 13,
-                    lineNumbers: 'on',
-                    scrollBeyondLastLine: false,
-                    automaticLayout: true,
-                    tabSize: 4,
-                    wordWrap: 'off',
-                  }}
-                />
-              </div>
-            </>
-          ) : (
-            <div className="flex-1 flex items-center justify-center text-steel-dim">
-              <p className="text-sm">Select a file to edit</p>
-            </div>
-          )}
-        </div>
+        <EditorPanel
+          selectedFile={selectedFile}
+          editorContent={editorContent}
+          onEditorChange={handleEditorChange}
+        />
       </div>
 
+      {/* Build panel */}
+      <BuildPanel
+        isCompiling={isCompiling}
+        compileResult={compileResult}
+        onDownloadBinary={handleDownloadBinary}
+        onRetry={handleCompile}
+        onFlashToDevice={handleFlashToDevice}
+        isFlashing={isFlashing}
+        isWebSerialSupported={webSerialSupported}
+      />
+
+      {/* Flash modal */}
+      {compileResult?.firmware && (
+        <FlashModal
+          isOpen={showFlashModal}
+          onClose={() => {
+            setShowFlashModal(false)
+            setIsFlashing(false)
+          }}
+          firmwareBase64={compileResult.firmware}
+          firmwareSize={compileResult.firmwareSize || 0}
+          projectName={project?.name || 'PHAESTUS Firmware'}
+        />
+      )}
+
       {/* Footer actions */}
-      <div className="flex-none px-6 py-4 border-t border-surface-700 bg-surface-900">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-4 text-sm text-steel-dim">
-            <span className="flex items-center gap-1.5">
-              <Code className="w-4 h-4" />
-              ESP32-C6 • Arduino Framework
-            </span>
-            <span className="text-surface-600">|</span>
-            <span>Compile with PlatformIO</span>
-          </div>
-          <div className="flex items-center gap-3">
-            <button
-              onClick={handleDownloadSource}
-              className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-steel bg-surface-800 hover:bg-surface-700 border border-surface-600 rounded transition-colors"
-            >
-              <FileArchive className="w-4 h-4" />
-              Download Source (.zip)
-            </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".bin,.hex,.elf"
-              onChange={handleUploadBinary}
-              className="hidden"
-            />
-            <button
-              onClick={() => fileInputRef.current?.click()}
-              className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-ash bg-copper hover:bg-copper-light rounded transition-colors"
-            >
-              <Upload className="w-4 h-4" />
-              Upload Binary (.bin)
-            </button>
+      <FooterActions
+        onDownloadSource={handleDownloadSource}
+        onUploadBinary={handleUploadBinary}
+        onCompile={handleCompile}
+        isCompiling={isCompiling}
+        selectedBoard={selectedBoard}
+        onBoardChange={setSelectedBoard}
+      />
+
+      {showVibePostCompileSplash && compileResult?.success && compileResult.firmware && (
+        <div className="fixed inset-0 z-40 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-xl border border-emerald-500/30 bg-surface-900 shadow-2xl p-6 space-y-4">
+            <h3 className="text-lg font-semibold text-steel">Firmware compiled successfully</h3>
+            <p className="text-sm text-steel-dim">
+              You can flash this build now if your hardware is connected, or continue to the
+              manufacturing export page.
+            </p>
+            <p className="text-xs text-surface-400">
+              Return to this page and press{' '}
+              <span className="font-medium text-copper">Flash to device</span> when you have the
+              hardware.
+            </p>
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                onClick={() => {
+                  setShowVibePostCompileSplash(false)
+                  handleFlashToDevice()
+                }}
+                className="px-3 py-2 rounded bg-copper/20 text-copper hover:bg-copper/30 transition-colors text-sm"
+              >
+                Flash To Device
+              </button>
+              <button
+                onClick={() => void handleContinueToExport()}
+                className="px-3 py-2 rounded bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 transition-colors text-sm"
+              >
+                Go To Export
+              </button>
+              <button
+                onClick={() => setShowVibePostCompileSplash(false)}
+                className="px-3 py-2 rounded bg-surface-700 text-steel-dim hover:text-steel hover:bg-surface-600 transition-colors text-sm"
+              >
+                Stay Here
+              </button>
+            </div>
           </div>
         </div>
-      </div>
+      )}
     </div>
   )
 }

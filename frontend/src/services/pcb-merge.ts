@@ -7,7 +7,9 @@
 
 import {
   parseKicadSch,
+  parseKicadPcb,
   KicadSch,
+  KicadPcb,
   SchematicSymbol,
   Wire,
   Pts,
@@ -15,14 +17,34 @@ import {
   Property,
   TitleBlock,
   Paper,
+  Footprint,
+  Segment,
+  Via,
+  GrLine,
+  PcbNet,
 } from 'kicadts'
 import type { PlacedBlock, PcbBlock } from '@/db/schema'
+import { logger } from '@/lib/logger'
 
 // Grid unit size in mm (0.5" = 12.7mm)
 const GRID_UNIT_MM = 12.7
 
 // Edge overlap for bus connections in mm
 const EDGE_OVERLAP_MM = 1.0
+
+// Signal name normalization: maps variant net names to canonical BusSignal names
+const SIGNAL_ALIASES: Record<string, string> = {
+  SPI0_MOSI: 'SPI_MOSI',
+  SPI0_MISO: 'SPI_MISO',
+  SPI0_SCK: 'SPI_SCK',
+  SPI0_CS: 'SPI_CS0',
+  I2C0_SDA: 'I2C1_SDA',
+  I2C0_SCL: 'I2C1_SCL',
+}
+
+function normalizeSignalName(name: string): string {
+  return SIGNAL_ALIASES[name] || name
+}
 
 export interface MergeResult {
   schematic: string // KiCad schematic S-expression
@@ -47,6 +69,24 @@ interface LoadedBlock {
 }
 
 /**
+ * Preprocess KiCad content to handle tokens not supported by kicadts
+ * The kicadts library doesn't support some newer KiCad 8 tokens like 'hide'
+ */
+function preprocessKicadContent(content: string): string {
+  // Remove standalone 'hide' tokens (used for hidden properties/pins)
+  // Match 'hide' preceded by whitespace and followed by whitespace or ')'
+  let processed = content.replace(/(\s)hide(\s|\))/g, '$1$2')
+
+  // Remove 'unlocked' token (another KiCad 8 addition)
+  processed = processed.replace(/(\s)unlocked(\s|\))/g, '$1$2')
+
+  // Handle (hide yes) or (hide no) patterns
+  processed = processed.replace(/\(hide\s+(yes|no)\)/g, '')
+
+  return processed
+}
+
+/**
  * Fetch a block's schematic file from the API
  */
 async function fetchBlockSchematic(slug: string): Promise<string> {
@@ -54,7 +94,8 @@ async function fetchBlockSchematic(slug: string): Promise<string> {
   if (!response.ok) {
     throw new Error(`Failed to fetch schematic for block ${slug}: ${response.statusText}`)
   }
-  return response.text()
+  const text = await response.text()
+  return preprocessKicadContent(text)
 }
 
 /**
@@ -120,8 +161,8 @@ export async function mergeBlockSchematics(
   blockData: PcbBlock[],
   projectName: string
 ): Promise<MergeResult> {
-  // Create a map for quick block lookup
-  const blockMap = new Map(blockData.map((b) => [b.id, b]))
+  // Create a map for quick block lookup by slug
+  const blockMap = new Map(blockData.map((b) => [b.slug, b]))
 
   // Build global net list
   const globalNets = buildGlobalNetList(blockData)
@@ -132,7 +173,7 @@ export async function mergeBlockSchematics(
   let maxY = 0
 
   for (const placed of placedBlocks) {
-    const block = blockMap.get(placed.blockId)
+    const block = blockMap.get(placed.blockSlug)
     if (block) {
       const endX = (placed.gridX + block.widthUnits) * GRID_UNIT_MM
       const endY = (placed.gridY + block.heightUnits) * GRID_UNIT_MM
@@ -145,9 +186,9 @@ export async function mergeBlockSchematics(
   const loadedBlocks: LoadedBlock[] = []
 
   for (const placed of placedBlocks) {
-    const block = blockMap.get(placed.blockId)
+    const block = blockMap.get(placed.blockSlug)
     if (!block || !block.files?.schematic) {
-      console.warn(`Block ${placed.blockSlug} has no schematic file, skipping`)
+      logger.warn('pcb', `Block ${placed.blockSlug} has no schematic file, skipping`)
       continue
     }
 
@@ -176,7 +217,7 @@ export async function mergeBlockSchematics(
         }
       }
     } catch (error) {
-      console.error(`Failed to load schematic for ${placed.blockSlug}:`, error)
+      logger.error('pcb', `Failed to load schematic for ${placed.blockSlug}`, { error })
     }
   }
 
@@ -481,4 +522,607 @@ export function autoPlaceBlocks(blocks: PcbBlock[]): PlacedBlock[] {
   }
 
   return placed
+}
+
+// =============================================================================
+// PCB File Merging
+// =============================================================================
+
+interface LoadedPcbBlock {
+  block: PcbBlock
+  placed: PlacedBlock
+  pcb: KicadPcb
+  offsetX: number
+  offsetY: number
+}
+
+/**
+ * Fetch a block's PCB file from the API
+ */
+async function fetchBlockPcb(slug: string): Promise<string> {
+  const response = await fetch(`/api/blocks/${slug}/files/${slug}.kicad_pcb`)
+  if (!response.ok) {
+    throw new Error(`Failed to fetch PCB for block ${slug}: ${response.statusText}`)
+  }
+  const text = await response.text()
+  return preprocessKicadContent(text)
+}
+
+/**
+ * Net mapping result with both ID and name
+ */
+interface NetMappingResult {
+  globalNets: Map<string, number> // globalNetName -> globalNetId
+  netMapping: Map<string, number> // "blockSlug:localNetName" -> globalNetId
+  netNameMapping: Map<string, string> // "blockSlug:localNetName" -> globalNetName
+}
+
+/**
+ * Build global net list from all blocks for PCB merging
+ * Returns maps for both ID and name lookups
+ */
+function buildPcbNetMapping(loadedBlocks: LoadedPcbBlock[]): NetMappingResult {
+  const globalNets = new Map<string, number>() // globalNetName -> globalNetId
+  const netMapping = new Map<string, number>() // "blockSlug:localNetName" -> globalNetId
+  const netNameMapping = new Map<string, string>() // "blockSlug:localNetName" -> globalNetName
+  let nextNetId = 1
+
+  // Standard bus signals that should be shared across all blocks
+  // Uses canonical names from BusSignalSchema
+  const busSignals = [
+    'GND',
+    'V3V3',
+    '3V3',
+    'VBUS',
+    '5V0',
+    'I2C1_SDA',
+    'I2C1_SCL',
+    'SPI_MOSI',
+    'SPI_MISO',
+    'SPI_SCK',
+    'SPI_CS0',
+    'GPIO_0',
+    'GPIO_1',
+    'GPIO_2',
+    'GPIO_3',
+    'GPIO_4',
+    'GPIO_5',
+    'GPIO_6',
+    'GPIO_7',
+    'AUX_0',
+    'AUX_1',
+    'AUX_2',
+    'AUX_3',
+    'AUX_4',
+    'AUX_5',
+    'AUX_6',
+  ]
+
+  // Reserve net 0 for unconnected
+  globalNets.set('', 0)
+
+  // Pre-assign bus signals
+  for (const signal of busSignals) {
+    globalNets.set(signal, nextNetId++)
+  }
+
+  // Process all blocks and map their local nets to global nets
+  for (const loaded of loadedBlocks) {
+    const nets = loaded.pcb.nets || []
+    for (const net of nets) {
+      const netName = net.name || ''
+      const localKey = `${loaded.block.slug}:${netName}`
+
+      // Normalize variant signal names to canonical form (e.g. SPI0_MOSI → SPI_MOSI)
+      const canonicalName = normalizeSignalName(netName)
+
+      if (netName === '') {
+        // Unconnected net
+        netMapping.set(localKey, 0)
+        netNameMapping.set(localKey, '')
+      } else if (globalNets.has(canonicalName)) {
+        // Bus signal - use existing global ID and canonical name
+        netMapping.set(localKey, globalNets.get(canonicalName)!)
+        netNameMapping.set(localKey, canonicalName)
+      } else {
+        // Block-local signal - create new global ID with block prefix
+        const globalName = `${loaded.block.slug}_${netName}`
+        if (!globalNets.has(globalName)) {
+          globalNets.set(globalName, nextNetId++)
+        }
+        netMapping.set(localKey, globalNets.get(globalName)!)
+        netNameMapping.set(localKey, globalName)
+      }
+    }
+  }
+
+  return { globalNets, netMapping, netNameMapping }
+}
+
+/**
+ * Get the global net ID and name for a local net in a block
+ */
+function getGlobalNet(
+  blockSlug: string,
+  localNetId: number,
+  localNets: PcbNet[],
+  netMapping: Map<string, number>,
+  netNameMapping: Map<string, string>
+): { id: number; name: string } {
+  const localNet = localNets.find((n) => n.id === localNetId)
+  const localNetName = localNet?.name || ''
+  const key = `${blockSlug}:${localNetName}`
+  return {
+    id: netMapping.get(key) ?? 0,
+    name: netNameMapping.get(key) ?? '',
+  }
+}
+
+/**
+ * Transform footprint position by offset
+ */
+function transformFootprint(
+  footprint: Footprint,
+  offsetX: number,
+  offsetY: number,
+  blockSlug: string,
+  localNets: PcbNet[],
+  netMapping: Map<string, number>,
+  netNameMapping: Map<string, string>
+): Footprint {
+  // Update position
+  const pos = footprint.position
+  if (pos && 'x' in pos && 'y' in pos) {
+    const x = typeof pos.x === 'number' ? pos.x : 0
+    const y = typeof pos.y === 'number' ? pos.y : 0
+    pos.x = x + offsetX
+    pos.y = y + offsetY
+  }
+
+  // Update reference designator to be unique
+  const refProp = footprint.properties?.find((p) => p.key === 'Reference')
+  if (refProp && refProp.value) {
+    refProp.value = `${refProp.value}_${blockSlug}`
+  }
+
+  // Remap pad nets - use global net ID AND name
+  if (footprint.fpPads) {
+    for (const pad of footprint.fpPads) {
+      if (pad.net) {
+        const localNetId = pad.net.id ?? 0
+        const globalNet = getGlobalNet(blockSlug, localNetId, localNets, netMapping, netNameMapping)
+        pad.net.id = globalNet.id
+        pad.net.name = globalNet.name
+      }
+    }
+  }
+
+  // Filter out silkscreen graphics from footprint
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const fpAny = footprint as any
+
+  // Helper to check if a layer is silkscreen
+  const isSilkscreen = (layer: { names?: string[] } | undefined) =>
+    layer?.names?.some((n) => n === 'F.SilkS' || n === 'B.SilkS') ?? false
+
+  // Filter fp_lines
+  if (fpAny._fpLines) {
+    fpAny._fpLines = fpAny._fpLines.filter(
+      (el: { layer?: { names?: string[] } }) => !isSilkscreen(el.layer)
+    )
+  }
+  // Filter fp_texts
+  if (fpAny._fpTexts) {
+    fpAny._fpTexts = fpAny._fpTexts.filter(
+      (el: { layer?: { names?: string[] } }) => !isSilkscreen(el.layer)
+    )
+  }
+  // Filter fp_circles
+  if (fpAny._fpCircles) {
+    fpAny._fpCircles = fpAny._fpCircles.filter(
+      (el: { layer?: { names?: string[] } }) => !isSilkscreen(el.layer)
+    )
+  }
+  // Filter fp_arcs
+  if (fpAny._fpArcs) {
+    fpAny._fpArcs = fpAny._fpArcs.filter(
+      (el: { layer?: { names?: string[] } }) => !isSilkscreen(el.layer)
+    )
+  }
+  // Filter fp_rects
+  if (fpAny._fpRects) {
+    fpAny._fpRects = fpAny._fpRects.filter(
+      (el: { layer?: { names?: string[] } }) => !isSilkscreen(el.layer)
+    )
+  }
+  // Filter fp_polys
+  if (fpAny._fpPolys) {
+    fpAny._fpPolys = fpAny._fpPolys.filter(
+      (el: { layer?: { names?: string[] } }) => !isSilkscreen(el.layer)
+    )
+  }
+
+  return footprint
+}
+
+/**
+ * Transform segment (trace) position by offset
+ */
+function transformSegment(
+  segment: Segment,
+  offsetX: number,
+  offsetY: number,
+  blockSlug: string,
+  localNets: PcbNet[],
+  netMapping: Map<string, number>,
+  netNameMapping: Map<string, string>
+): Segment {
+  if (segment.start) {
+    const x = typeof segment.start.x === 'number' ? segment.start.x : 0
+    const y = typeof segment.start.y === 'number' ? segment.start.y : 0
+    segment.start.x = x + offsetX
+    segment.start.y = y + offsetY
+  }
+  if (segment.end) {
+    const x = typeof segment.end.x === 'number' ? segment.end.x : 0
+    const y = typeof segment.end.y === 'number' ? segment.end.y : 0
+    segment.end.x = x + offsetX
+    segment.end.y = y + offsetY
+  }
+
+  // Remap net - use global net ID AND name
+  if (segment.net) {
+    const localNetId = segment.net.id ?? 0
+    const globalNet = getGlobalNet(blockSlug, localNetId, localNets, netMapping, netNameMapping)
+    segment.net.id = globalNet.id
+    // Segments also have net name in some versions
+    if ('name' in segment.net) {
+      ;(segment.net as { id?: number; name?: string }).name = globalNet.name
+    }
+  }
+
+  return segment
+}
+
+/**
+ * Transform via position by offset
+ */
+function transformVia(
+  via: Via,
+  offsetX: number,
+  offsetY: number,
+  blockSlug: string,
+  localNets: PcbNet[],
+  netMapping: Map<string, number>,
+  netNameMapping: Map<string, string>
+): Via {
+  if (via.at) {
+    const x = typeof via.at.x === 'number' ? via.at.x : 0
+    const y = typeof via.at.y === 'number' ? via.at.y : 0
+    via.at.x = x + offsetX
+    via.at.y = y + offsetY
+  }
+
+  // Remap net - use global net ID AND name
+  if (via.net) {
+    const localNetId = via.net.id ?? 0
+    const globalNet = getGlobalNet(blockSlug, localNetId, localNets, netMapping, netNameMapping)
+    via.net.id = globalNet.id
+    // Vias also have net name in some versions
+    if ('name' in via.net) {
+      ;(via.net as { id?: number; name?: string }).name = globalNet.name
+    }
+  }
+
+  return via
+}
+
+/**
+ * Transform graphic line position by offset
+ */
+function transformGrLine(line: GrLine, offsetX: number, offsetY: number): GrLine {
+  if (line.start) {
+    const x = typeof line.start.x === 'number' ? line.start.x : 0
+    const y = typeof line.start.y === 'number' ? line.start.y : 0
+    line.start.x = x + offsetX
+    line.start.y = y + offsetY
+  }
+  if (line.end) {
+    const x = typeof line.end.x === 'number' ? line.end.x : 0
+    const y = typeof line.end.y === 'number' ? line.end.y : 0
+    line.end.x = x + offsetX
+    line.end.y = y + offsetY
+  }
+  return line
+}
+
+/**
+ * Generate board outline for merged PCB
+ */
+function generateBoardOutline(boardWidth: number, boardHeight: number): GrLine[] {
+  const lines: GrLine[] = []
+  const layer = 'Edge.Cuts'
+
+  // Top edge
+  lines.push(
+    new GrLine({
+      start: new Xy(0, 0),
+      end: new Xy(boardWidth, 0),
+      layer,
+    })
+  )
+
+  // Right edge
+  lines.push(
+    new GrLine({
+      start: new Xy(boardWidth, 0),
+      end: new Xy(boardWidth, boardHeight),
+      layer,
+    })
+  )
+
+  // Bottom edge
+  lines.push(
+    new GrLine({
+      start: new Xy(boardWidth, boardHeight),
+      end: new Xy(0, boardHeight),
+      layer,
+    })
+  )
+
+  // Left edge
+  lines.push(
+    new GrLine({
+      start: new Xy(0, boardHeight),
+      end: new Xy(0, 0),
+      layer,
+    })
+  )
+
+  return lines
+}
+
+export interface PcbMergeResult {
+  pcb: string // KiCad PCB S-expression
+  boardSize: { width: number; height: number }
+  blockCount: number
+}
+
+/**
+ * Merge multiple block PCB files into a single PCB
+ */
+export async function mergeBlockPCBs(
+  placedBlocks: PlacedBlock[],
+  blockData: PcbBlock[],
+  _projectName: string
+): Promise<PcbMergeResult> {
+  // Create a map for quick block lookup by slug
+  const blockMap = new Map(blockData.map((b) => [b.slug, b]))
+
+  // Calculate board bounds
+  let maxX = 0
+  let maxY = 0
+
+  for (const placed of placedBlocks) {
+    const block = blockMap.get(placed.blockSlug)
+    if (block) {
+      const endX = (placed.gridX + block.widthUnits) * GRID_UNIT_MM
+      const endY = (placed.gridY + block.heightUnits) * GRID_UNIT_MM
+      maxX = Math.max(maxX, endX)
+      maxY = Math.max(maxY, endY)
+    }
+  }
+
+  // Load and parse all block PCBs
+  const loadedBlocks: LoadedPcbBlock[] = []
+
+  for (const placed of placedBlocks) {
+    const block = blockMap.get(placed.blockSlug)
+    if (!block || !block.files?.pcb) {
+      logger.warn('pcb', `Block ${placed.blockSlug} has no PCB file, skipping`)
+      continue
+    }
+
+    try {
+      const pcbText = await fetchBlockPcb(placed.blockSlug)
+      logger.info('pcb', `Fetched PCB for ${placed.blockSlug}`, { length: pcbText.length })
+      const pcb = parseKicadPcb(pcbText)
+      logger.info('pcb', `Parsed PCB for ${placed.blockSlug}`, {
+        footprints: pcb.footprints?.length,
+        nets: pcb.nets?.length,
+        segments: pcb.segments?.length,
+      })
+      const offset = calculateBlockOffset(placed.gridX, placed.gridY)
+
+      loadedBlocks.push({
+        block,
+        placed,
+        pcb,
+        offsetX: offset.x,
+        offsetY: offset.y,
+      })
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : String(error)
+      const errorStack = error instanceof Error ? error.stack : undefined
+      logger.error('pcb', `Failed to load PCB for ${placed.blockSlug}`, {
+        error: errorMsg,
+        stack: errorStack,
+      })
+      // Re-throw to propagate the error
+      throw new Error(`Failed to load PCB for ${placed.blockSlug}: ${errorMsg}`)
+    }
+  }
+
+  if (loadedBlocks.length === 0) {
+    throw new Error('No valid PCB blocks to merge')
+  }
+
+  // Build global net mapping
+  const { globalNets, netMapping, netNameMapping } = buildPcbNetMapping(loadedBlocks)
+
+  // Create merged PCB using first block as template for layers/setup
+  const templatePcb = loadedBlocks[0].pcb
+
+  const mergedPcb = new KicadPcb({
+    version: 20241229,
+    generator: 'phaestus',
+  })
+
+  // Use 'any' to access internal kicadts properties (getString() uses _sx* and _* arrays)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const pcbAny = mergedPcb as any
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const templateAny = templatePcb as any
+
+  // Copy layers from template
+  if (templateAny._sxLayers) {
+    pcbAny._sxLayers = templateAny._sxLayers
+  }
+
+  // Copy setup from template
+  if (templateAny._sxSetup) {
+    pcbAny._sxSetup = templateAny._sxSetup
+  }
+
+  // Copy general settings from template
+  if (templateAny._sxGeneral) {
+    pcbAny._sxGeneral = templateAny._sxGeneral
+  }
+
+  // Build global net list - use internal _nets array
+  pcbAny._nets = []
+  for (const [name, id] of globalNets) {
+    pcbAny._nets.push(new PcbNet(id, name))
+  }
+
+  // Merge footprints from all blocks - use internal _footprints array
+  pcbAny._footprints = []
+  for (const loaded of loadedBlocks) {
+    const footprints = loaded.pcb.footprints || []
+    const localNets = loaded.pcb.nets || []
+
+    for (const footprint of footprints) {
+      const transformed = transformFootprint(
+        footprint,
+        loaded.offsetX,
+        loaded.offsetY,
+        loaded.block.slug,
+        localNets,
+        netMapping,
+        netNameMapping
+      )
+      pcbAny._footprints.push(transformed)
+    }
+  }
+
+  // Merge segments (traces) from all blocks - use internal _segments array
+  pcbAny._segments = []
+  for (const loaded of loadedBlocks) {
+    const segments = loaded.pcb.segments || []
+    const localNets = loaded.pcb.nets || []
+
+    for (const segment of segments) {
+      const transformed = transformSegment(
+        segment,
+        loaded.offsetX,
+        loaded.offsetY,
+        loaded.block.slug,
+        localNets,
+        netMapping,
+        netNameMapping
+      )
+      pcbAny._segments.push(transformed)
+    }
+  }
+
+  // Merge vias from all blocks - use internal _vias array
+  pcbAny._vias = []
+  for (const loaded of loadedBlocks) {
+    const vias = loaded.pcb.vias || []
+    const localNets = loaded.pcb.nets || []
+
+    for (const via of vias) {
+      const transformed = transformVia(
+        via,
+        loaded.offsetX,
+        loaded.offsetY,
+        loaded.block.slug,
+        localNets,
+        netMapping,
+        netNameMapping
+      )
+      pcbAny._vias.push(transformed)
+    }
+  }
+
+  // Merge graphic lines (except edge cuts and silkscreen - we'll regenerate outline)
+  pcbAny._grLines = []
+  for (const loaded of loadedBlocks) {
+    const graphicLines = loaded.pcb.graphicLines || []
+
+    for (const line of graphicLines) {
+      // Skip edge cuts - we'll generate a unified board outline
+      if (line.layer?.names?.includes('Edge.Cuts')) continue
+      // Skip silkscreen layers
+      if (line.layer?.names?.includes('F.SilkS') || line.layer?.names?.includes('B.SilkS')) continue
+
+      const transformed = transformGrLine(line, loaded.offsetX, loaded.offsetY)
+      pcbAny._grLines.push(transformed)
+    }
+  }
+
+  // Generate unified board outline
+  const boardOutline = generateBoardOutline(maxX, maxY)
+  for (const line of boardOutline) {
+    pcbAny._grLines.push(line)
+  }
+
+  // Helper to check if layer is silkscreen
+  const isSilkscreen = (layer: { names?: string[] } | undefined) =>
+    layer?.names?.some((n) => n === 'F.SilkS' || n === 'B.SilkS') ?? false
+
+  // Filter other graphic elements from silkscreen
+  // Note: kicadts stores these in internal _gr* arrays
+  if (pcbAny._grTexts) {
+    pcbAny._grTexts = pcbAny._grTexts.filter(
+      (el: { layer?: { names?: string[] } }) => !isSilkscreen(el.layer)
+    )
+  }
+  if (pcbAny._grArcs) {
+    pcbAny._grArcs = pcbAny._grArcs.filter(
+      (el: { layer?: { names?: string[] } }) => !isSilkscreen(el.layer)
+    )
+  }
+  if (pcbAny._grCircles) {
+    pcbAny._grCircles = pcbAny._grCircles.filter(
+      (el: { layer?: { names?: string[] } }) => !isSilkscreen(el.layer)
+    )
+  }
+  if (pcbAny._grRects) {
+    pcbAny._grRects = pcbAny._grRects.filter(
+      (el: { layer?: { names?: string[] } }) => !isSilkscreen(el.layer)
+    )
+  }
+  if (pcbAny._grPolys) {
+    pcbAny._grPolys = pcbAny._grPolys.filter(
+      (el: { layer?: { names?: string[] } }) => !isSilkscreen(el.layer)
+    )
+  }
+
+  // Get PCB output
+  const pcbOutput = mergedPcb.getString()
+
+  logger.info('pcb', 'Merged PCB output', {
+    length: pcbOutput.length,
+    startsWith: pcbOutput.substring(0, 200),
+    footprintCount: pcbAny._footprints?.length ?? 0,
+    segmentCount: pcbAny._segments?.length ?? 0,
+    netCount: pcbAny._nets?.length ?? 0,
+  })
+
+  return {
+    pcb: pcbOutput,
+    boardSize: { width: maxX, height: maxY },
+    blockCount: loadedBlocks.length,
+  }
 }

@@ -32,6 +32,9 @@ interface ProjectSpec {
     firmware?: StageStatus
     export?: StageStatus
   }
+  finalSpec?: {
+    name?: string
+  }
 }
 
 interface Project {
@@ -85,7 +88,9 @@ function StageProgressIndicator({ project }: { project: Project }) {
     // For spec stage, also check project status for backwards compatibility
     if (stageKey === 'spec') {
       if (project.status === 'complete') return 'complete'
-      if (['analyzing', 'refining', 'generating', 'selecting', 'finalizing'].includes(project.status)) {
+      if (
+        ['analyzing', 'refining', 'generating', 'selecting', 'finalizing'].includes(project.status)
+      ) {
         return 'current'
       }
       if (project.status === 'draft') return 'current'
@@ -320,7 +325,8 @@ export function ProjectsPage() {
                 {deleteConfirm === project.id ? (
                   <div className="bg-red-500/10 border border-red-500/30 p-4">
                     <p className="text-steel mb-3">
-                      Delete "{project.name || 'Untitled Project'}"?
+                      Delete "{project.spec?.finalSpec?.name || project.name || 'Untitled Project'}
+                      "?
                     </p>
                     <div className="flex gap-2">
                       <button
@@ -347,7 +353,7 @@ export function ProjectsPage() {
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-3 mb-2">
                           <h3 className="text-base font-semibold text-steel truncate">
-                            {project.name || 'Untitled Project'}
+                            {project.spec?.finalSpec?.name || project.name || 'Untitled Project'}
                           </h3>
                         </div>
                         <div className="mb-2">
@@ -363,7 +369,7 @@ export function ProjectsPage() {
                       <div className="flex items-center gap-2 flex-shrink-0 mt-1">
                         <button
                           onClick={(e) => handleDeleteClick(e, project.id)}
-                          className="p-1.5 text-surface-500 hover:text-red-400 transition-colors opacity-0 group-hover:opacity-100"
+                          className="p-1.5 text-surface-500 hover:text-red-400 transition-colors opacity-0 group-hover:opacity-100 pointer-events-none group-hover:pointer-events-auto"
                           title="Delete project"
                         >
                           <Trash2 className="w-4 h-4" strokeWidth={1.5} />

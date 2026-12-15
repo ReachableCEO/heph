@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
-import { Loader2, AlertCircle, Maximize2, Minimize2 } from 'lucide-react'
+import { AlertCircle, Maximize2, Minimize2 } from 'lucide-react'
 import { clsx } from 'clsx'
 
 interface KiCanvasViewerProps {
   /** URL to the KiCad schematic or PCB file */
-  src: string
+  src?: string
+  /** Raw KiCad S-expression content (schematic or PCB) - alternative to src */
+  content?: string
   /** Type of document to display */
   type?: 'schematic' | 'pcb'
   /** Control level: none, basic, or full */
   controls?: 'none' | 'basic' | 'full'
+  /** Theme: kicad (light) or dark */
+  theme?: 'kicad' | 'dark'
   /** Additional class names */
   className?: string
   /** Callback when loading completes */
@@ -35,8 +39,8 @@ async function loadKiCanvas(): Promise<void> {
 
     const script = document.createElement('script')
     script.type = 'module'
-    // Using unpkg CDN for KiCanvas - this bundles all dependencies
-    script.src = 'https://kicanvas.org/kicanvas/kicanvas.js'
+    // Using forked KiCanvas with content attribute support and proper theming
+    script.src = 'https://kicanvas.mikeayles.com/kicanvas/kicanvas.js'
     script.onload = () => {
       kicanvasLoaded = true
       resolve()
@@ -52,23 +56,30 @@ async function loadKiCanvas(): Promise<void> {
 
 export function KiCanvasViewer({
   src,
+  content,
   type = 'schematic',
   controls = 'basic',
+  theme = 'kicad',
   className,
   onLoad,
   onError,
 }: KiCanvasViewerProps) {
   const containerRef = useRef<HTMLDivElement>(null)
-  const [loading, setLoading] = useState(true)
+  const embedRef = useRef<HTMLElement | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [isFullscreen, setIsFullscreen] = useState(false)
 
+  /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
+    if (!src && !content) {
+      setError('No source or content provided')
+      return
+    }
+
     let mounted = true
 
     async function init() {
       try {
-        setLoading(true)
         setError(null)
 
         // Load KiCanvas script
@@ -81,21 +92,34 @@ export function KiCanvasViewer({
 
         if (!mounted || !containerRef.current) return
 
-        // Clear previous content
-        containerRef.current.innerHTML = ''
+        // Remove previous embed if it exists
+        if (embedRef.current && embedRef.current.parentNode) {
+          embedRef.current.parentNode.removeChild(embedRef.current)
+          embedRef.current = null
+        }
 
         // Create KiCanvas embed element
         const embed = document.createElement('kicanvas-embed')
-        embed.setAttribute('src', src)
+        embedRef.current = embed
+
+        // Use content attribute if provided (forked feature), otherwise use src
+        if (content) {
+          embed.setAttribute('content', content)
+        } else if (src) {
+          embed.setAttribute('src', src)
+        }
+
         embed.setAttribute('controls', controls)
+        embed.setAttribute('theme', theme)
         embed.style.width = '100%'
         embed.style.height = '100%'
         embed.style.display = 'block'
+        embed.style.position = 'absolute'
+        embed.style.inset = '0'
 
         // Listen for load/error events
         embed.addEventListener('load', () => {
           if (mounted) {
-            setLoading(false)
             onLoad?.()
           }
         })
@@ -104,24 +128,15 @@ export function KiCanvasViewer({
           if (mounted) {
             const msg = (e as CustomEvent).detail?.message || 'Failed to load document'
             setError(msg)
-            setLoading(false)
             onError?.(msg)
           }
         })
 
         containerRef.current.appendChild(embed)
-
-        // Set a timeout for loading
-        setTimeout(() => {
-          if (mounted && loading) {
-            setLoading(false)
-          }
-        }, 5000)
       } catch (err) {
         if (mounted) {
           const msg = err instanceof Error ? err.message : 'Failed to initialize viewer'
           setError(msg)
-          setLoading(false)
           onError?.(msg)
         }
       }
@@ -131,8 +146,14 @@ export function KiCanvasViewer({
 
     return () => {
       mounted = false
+      // Clean up embed on unmount
+      if (embedRef.current && embedRef.current.parentNode) {
+        embedRef.current.parentNode.removeChild(embedRef.current)
+        embedRef.current = null
+      }
     }
-  }, [src, controls, onLoad, onError])
+  }, [src, content, controls, theme, onLoad, onError])
+  /* eslint-enable react-hooks/set-state-in-effect */
 
   // Handle fullscreen toggle
   const toggleFullscreen = () => {
@@ -165,16 +186,6 @@ export function KiCanvasViewer({
         className
       )}
     >
-      {/* Loading overlay */}
-      {loading && (
-        <div className="absolute inset-0 flex items-center justify-center bg-surface-900/80 z-10">
-          <div className="text-center">
-            <Loader2 className="w-8 h-8 text-copper animate-spin mx-auto mb-2" strokeWidth={1.5} />
-            <p className="text-sm text-steel-dim">Loading {type}...</p>
-          </div>
-        </div>
-      )}
-
       {/* Error state */}
       {error && (
         <div className="absolute inset-0 flex items-center justify-center bg-surface-900/80 z-10">

@@ -1,127 +1,95 @@
 <p align="center">
-  <img src="frontend/public/logo.png" alt="PHAESTUS" width="120" />
+  <img src="frontend/public/logo.png" alt="Phaestus" width="120" />
 </p>
 
-<h1 align="center">PHAESTUS</h1>
+# Phaestus
 
-<p align="center"><strong>Forged Intelligence.</strong> Hardware design from natural language.</p>
+Phaestus is a web app that turns a product idea into hardware deliverables:
 
-<p align="center">
-  <a href="https://phaestus.app">Live Demo</a> •
-  <a href="#quick-start">Quick Start</a> •
-  <a href="#architecture">Architecture</a>
-</p>
+- specification and feasibility output
+- PCB artifacts from validated module blocks
+- enclosure geometry
+- firmware source and cloud compilation
+- export package for manufacturing and flashing
 
----
+The project is frontend-heavy. Most workflow logic lives in the React app, while Cloudflare Functions handle auth, persistence, and external service/API access.
 
-PHAESTUS transforms natural language specifications into manufacturable hardware through a guided 5-step process:
+## What the app does
 
-1. **Feasibility Analysis** - Scores your idea across categories (communication, processing, power, I/O)
-2. **Refinement** - Surfaces questions to lock down open decisions
-3. **Blueprints** - Generates product render variations with iterative feedback
-4. **Selection** - Pick your favorite design direction
-5. **Finalization** - Generates locked spec with detailed BOM
+The workspace runs through five stages:
 
-**Current Capabilities**:
-- KiCad schematics with auto-selected circuit blocks
-- 3D-printable enclosures (OpenSCAD → STL)
-- ESP32 firmware with Monaco editor and AI generation
-- Bill of Materials export (CSV)
-- Multi-agent orchestration for autonomous design
-- Complete project export (spec, BOM, enclosure, firmware)
+1. Spec: analyze feasibility, refine requirements, finalize a buildable spec.
+2. PCB: select/place validated blocks, merge schematics/PCB outputs, generate manufacturing data.
+3. Enclosure: generate OpenSCAD-based enclosure artifacts and previews.
+4. Firmware: generate firmware and compile through PlatformIO service.
+5. Export: package outputs and support device flashing flow.
 
-## Live Demo
+## Architecture
 
-**https://phaestus.app**
+- Frontend: React 19 + TypeScript + Vite (`frontend/`)
+- Edge/API: Cloudflare Pages Functions (`frontend/functions/`)
+- Database: Cloudflare D1 (SQLite)
+- Object storage: Cloudflare R2
+- LLM orchestration: LangGraph-based graph/node flow in `frontend/src/services/langgraph/`
+- External services:
+  - `PLATFORMIO_SERVICE_URL` for firmware compilation
+  - `KICAD_SERVICE_URL` for KiCad-related generation
 
-Contact: contact@phaestus.app
+## Repository layout
 
-## Scope
+- `frontend/`: main app, API functions, tests, build scripts
+- `kicad-service/`: KiCad microservice
+- `platformio-service/`: firmware compile microservice
+- `kicad_seed_data/`: seed/reference PCB data
+- `branding/`: brand assets
 
-PHAESTUS focuses on hobbyist/maker-level hardware. Hard rejections:
-- FPGA designs
-- High voltage (>24V)
-- Safety-critical systems
-- Healthcare/medical devices
+## Local development
 
-## Quick Start
+Prerequisites:
+
+- Node.js 20+
+- pnpm 9+
+
+Install and run:
 
 ```bash
 cd frontend
 pnpm install
-pnpm dev:full    # Full stack with D1/R2 bindings
+pnpm dev:full
 ```
 
-Open http://localhost:8788
+`dev:full` builds and starts local Pages runtime with D1/R2 bindings.
 
-## Tech Stack
-
-| Layer | Technology |
-|-------|------------|
-| **Frontend** | React 19, Vite, TypeScript, TailwindCSS, Zustand |
-| **Backend** | Cloudflare Pages Functions |
-| **Database** | Cloudflare D1 (SQLite) |
-| **Storage** | Cloudflare R2 |
-| **LLM** | OpenRouter (Gemini 3.0 Flash) |
-| **Testing** | Vitest (525+ tests, 70% coverage) |
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    Cloudflare Edge                       │
-├─────────────────────────────────────────────────────────┤
-│  Pages (Static)  │  Functions (API)  │  D1  │  R2      │
-│  React SPA       │  /api/*           │  DB  │  Assets  │
-└─────────────────────────────────────────────────────────┘
-                            │
-                            ▼
-                    ┌───────────────┐
-                    │  OpenRouter   │
-                    │  (LLM Proxy)  │
-                    └───────────────┘
-```
-
-## Development
+## Useful commands (from `frontend/`)
 
 ```bash
-pnpm install      # Install dependencies
-pnpm dev          # Frontend only (port 5173)
-pnpm dev:full     # Full stack (port 8788)
-pnpm test         # Run tests
-pnpm test:coverage # Run with coverage
-pnpm typecheck    # Type check
-pnpm lint         # Lint
+pnpm dev           # Vite only
+pnpm dev:full      # full local stack (Pages + D1/R2)
+pnpm lint
+pnpm typecheck
+pnpm test:run
+pnpm check         # typecheck + tests + build (CI-equivalent)
+pnpm build
 ```
 
-## Database
+## Environment notes
 
-```bash
-pnpm db:migrate          # Run migrations locally
-pnpm db:migrate:remote   # Run migrations on production D1
-pnpm db:reset            # Reset and re-run all migrations
-```
+Configure required secrets and service URLs through Cloudflare/Wrangler env settings used by Pages Functions. Keep API keys server-side; do not expose provider keys to the browser.
 
 ## Deployment
 
+Main branch deploys via GitHub Actions to Cloudflare Pages.
+
+Manual deploy (from `frontend/`):
+
 ```bash
-pnpm deploy   # Build and deploy to Cloudflare Pages
+pnpm build
+pnpm exec wrangler pages deploy dist --project-name=phaestus
 ```
 
-Secrets are managed via `wrangler pages secret put <NAME>`.
+## Constraints and scope
 
-## Security
-
-- Bcrypt password hashing (auto-migrates from plaintext)
-- Session-based auth with 7-day sliding expiry
-- LLM retry logic with exponential backoff (3 attempts)
-- Input validation and length limits (2000 char max)
-- Cost tracking for all LLM requests
-
-**Known Issues** (see CLAUDE.md for full list):
-- JSON parsing should use Zod validation
-- Rate limiting needed on auth endpoints
-- Memory management in orchestrator conversation history
+Current flows are optimized around the existing validated block catalog and supported firmware/enclosure toolchain. Ideas outside that catalog or safety-critical/high-voltage domains are intentionally constrained in feasibility and stage routing.
 
 ## License
 

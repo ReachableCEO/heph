@@ -1,6 +1,6 @@
 /**
  * API Middleware
- * Handles authentication for protected routes
+ * Handles authentication, rate limiting, and request size limits for protected routes
  */
 
 import type { Env } from '../env'
@@ -11,10 +11,17 @@ const PUBLIC_ROUTES = [
   '/api/auth/login',
   '/api/auth/logout',
   '/api/auth/me',
+  '/api/auth/workos',
+  '/api/auth/callback',
   '/api/blocks',
   '/api/images',
   '/api/gallery',
+  '/api/blog',
 ]
+
+// Request size limits (in bytes)
+const MAX_REQUEST_SIZE = 10 * 1024 * 1024 // 10MB general limit
+const MAX_SPEC_SIZE = 5 * 1024 * 1024 // 5MB for spec updates
 
 export const onRequest: PagesFunction<Env> = async (context) => {
   const { env } = context
@@ -23,11 +30,38 @@ export const onRequest: PagesFunction<Env> = async (context) => {
   const method = context.request.method
   const requestId = crypto.randomUUID().replace(/-/g, '')
 
+  // Check request size for POST/PUT/PATCH requests
+  if (['POST', 'PUT', 'PATCH'].includes(method)) {
+    const contentLength = context.request.headers.get('Content-Length')
+    const limit = path.includes('/projects/') ? MAX_SPEC_SIZE : MAX_REQUEST_SIZE
+
+    if (contentLength && Number.isFinite(parseInt(contentLength, 10))) {
+      const size = parseInt(contentLength, 10)
+      if (size > limit) {
+        return Response.json(
+          { error: `Request body too large. Maximum size is ${Math.floor(limit / 1024 / 1024)}MB` },
+          { status: 413 }
+        )
+      }
+    } else if (context.request.body) {
+      // Fallback for chunked/streamed requests where Content-Length is absent.
+      const bodySize = (await context.request.clone().arrayBuffer()).byteLength
+      if (bodySize > limit) {
+        return Response.json(
+          { error: `Request body too large. Maximum size is ${Math.floor(limit / 1024 / 1024)}MB` },
+          { status: 413 }
+        )
+      }
+    }
+  }
+
   // Store request ID for logging
   context.data.requestId = requestId
 
+  const isPublicRoute = PUBLIC_ROUTES.some((route) => path === route || path.startsWith(`${route}/`))
+
   // Allow public routes
-  if (PUBLIC_ROUTES.some((route) => path.startsWith(route))) {
+  if (isPublicRoute) {
     return context.next()
   }
 
@@ -45,15 +79,21 @@ export const onRequest: PagesFunction<Env> = async (context) => {
     return Response.json({ error: 'Invalid session' }, { status: 401 })
   }
 
-  // Validate session and get user with admin status
+  // Validate session and get user with admin status and control mode
   const result = await env.DB.prepare(
-    `SELECT u.id, u.username, u.display_name, u.is_admin
+    `SELECT u.id, u.username, u.display_name, u.is_admin, u.control_mode
      FROM sessions s
      JOIN users u ON s.user_id = u.id
      WHERE s.id = ? AND s.expires_at > datetime('now')`
   )
     .bind(sessionId)
-    .first<{ id: string; username: string; display_name: string | null; is_admin: number }>()
+    .first<{
+      id: string
+      username: string
+      display_name: string | null
+      is_admin: number
+      control_mode: string | null
+    }>()
 
   if (!result) {
     return Response.json({ error: 'Session expired' }, { status: 401 })
@@ -73,11 +113,16 @@ export const onRequest: PagesFunction<Env> = async (context) => {
     username: result.username,
     displayName: result.display_name,
     isAdmin,
+    controlMode: result.control_mode || 'fix_it',
   }
 
   // Log request for admin users
   if (isAdmin) {
-    const logger = createLogger(env, context.data.user as any, requestId)
+    const logger = createLogger(
+      env,
+      context.data.user as { id: string; username: string; isAdmin?: boolean },
+      requestId
+    )
     await logger.api(`${method} ${path}`, {
       query: Object.fromEntries(url.searchParams),
     })

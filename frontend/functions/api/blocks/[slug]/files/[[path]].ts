@@ -25,6 +25,10 @@ const CONTENT_TYPES: Record<string, string> = {
   '.step': 'model/step',
   '.stp': 'model/step',
   '.png': 'image/png',
+  '.zip': 'application/zip',
+  '.json': 'application/json',
+  '.csv': 'text/csv',
+  '.pos': 'text/csv',
 }
 
 export const onRequestGet: PagesFunction<Env> = async (context) => {
@@ -37,6 +41,18 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 
   if (!filename) {
     return Response.json({ error: 'Filename required' }, { status: 400 })
+  }
+
+  // Validate filename: reject path traversal, backslashes, control characters
+  if (
+    filename.includes('..') ||
+    filename.includes('\\') ||
+    /[\x00-\x1f\x7f]/.test(filename) ||
+    filename.startsWith('/') ||
+    filename.endsWith('/') ||
+    filename.includes('//')
+  ) {
+    return Response.json({ error: 'Invalid filename' }, { status: 400 })
   }
 
   // Verify block exists
@@ -63,6 +79,7 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
   return new Response(object.body, {
     headers: {
       'Content-Type': contentType,
+      'Content-Length': object.size.toString(),
       'Cache-Control': 'public, max-age=3600',
       'Access-Control-Allow-Origin': '*',
     },

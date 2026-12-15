@@ -20,6 +20,7 @@ import {
   ChevronRight,
   Search,
   Image as ImageIcon,
+  FlaskConical,
 } from 'lucide-react'
 
 // =============================================================================
@@ -178,9 +179,7 @@ export function GalleryPage() {
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-4">
               <Link to="/" className="flex items-center gap-2">
-                <div className="w-8 h-8 bg-copper-gradient rounded flex items-center justify-center">
-                  <span className="text-ash font-bold text-sm">P</span>
-                </div>
+                <img src="/logo.png" alt="Phaestus" className="h-8 w-auto" />
                 <span className="text-lg font-bold text-steel">PHAESTUS</span>
               </Link>
               <span className="text-surface-500">|</span>
@@ -199,7 +198,7 @@ export function GalleryPage() {
       {/* Hero Section */}
       <div className="bg-surface-900 border-b border-surface-700">
         <div className="max-w-7xl mx-auto px-6 py-12">
-          <h2 className="text-3xl font-bold text-steel mb-3">Hardware Designs by AI</h2>
+          <h2 className="text-3xl font-bold text-steel mb-3">Hardware Designed by AI</h2>
           <p className="text-lg text-steel-dim mb-6 max-w-2xl">
             Browse projects created with PHAESTUS - from idea to manufacturable design in minutes.
             Each project includes specifications, PCB layouts, enclosures, and firmware.
@@ -220,6 +219,19 @@ export function GalleryPage() {
               <Code className="w-5 h-5" strokeWidth={1.5} />
               <span className="text-steel-dim text-sm">Firmware Ready</span>
             </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Test Projects Banner */}
+      <div className="bg-amber-500/10 border-b border-amber-500/20">
+        <div className="max-w-7xl mx-auto px-6 py-3">
+          <div className="flex items-center gap-3">
+            <FlaskConical className="w-5 h-5 text-amber-400 flex-shrink-0" strokeWidth={1.5} />
+            <p className="text-sm text-amber-200">
+              <span className="font-medium">These are test projects.</span>{' '}
+              Final projects with 3D CAD previews expected in a few days.
+            </p>
           </div>
         </div>
       </div>

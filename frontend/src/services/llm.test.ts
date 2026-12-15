@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest'
 import { llm, type ChatOptions, type StreamCallbacks } from './llm'
 
 // Mock fetch
@@ -112,7 +112,7 @@ describe('llm service', () => {
 
       await llm.chat(options)
 
-      const body = JSON.parse((mockFetch.mock.calls[0][1] as any).body)
+      const body = JSON.parse((mockFetch.mock.calls[0][1] as { body: string }).body)
       expect(body.projectId).toBe('project-123')
     })
   })
@@ -162,7 +162,7 @@ describe('llm service', () => {
       await llm.chatStream({ messages: [] }, callbacks)
 
       expect(callbacks.onError).toHaveBeenCalledWith(expect.any(Error))
-      expect((callbacks.onError as any).mock.calls[0][0].message).toBe('Stream failed')
+      expect((callbacks.onError as Mock).mock.calls[0][0].message).toBe('Stream failed')
     })
 
     it('should call onError with default message when none provided', async () => {
@@ -179,7 +179,7 @@ describe('llm service', () => {
 
       await llm.chatStream({ messages: [] }, callbacks)
 
-      expect((callbacks.onError as any).mock.calls[0][0].message).toBe('LLM stream failed')
+      expect((callbacks.onError as Mock).mock.calls[0][0].message).toBe('LLM stream failed')
     })
 
     it('should call onError when no response body', async () => {
@@ -312,6 +312,39 @@ describe('llm service', () => {
         'data: not-valid-json\n',
         'data: {"done":true}\n',
       ]
+
+      let chunkIndex = 0
+      const mockReader = {
+        read: vi.fn().mockImplementation(() => {
+          if (chunkIndex < chunks.length) {
+            const encoder = new TextEncoder()
+            const chunk = encoder.encode(chunks[chunkIndex++])
+            return Promise.resolve({ done: false, value: chunk })
+          }
+          return Promise.resolve({ done: true, value: undefined })
+        }),
+      }
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        body: { getReader: () => mockReader },
+      })
+
+      const callbacks: StreamCallbacks = {
+        onToken: vi.fn(),
+        onComplete: vi.fn(),
+        onError: vi.fn(),
+      }
+
+      await llm.chatStream({ messages: [] }, callbacks)
+
+      expect(callbacks.onToken).toHaveBeenCalledWith('Hello')
+      expect(callbacks.onComplete).toHaveBeenCalled()
+      expect(callbacks.onError).not.toHaveBeenCalled()
+    })
+
+    it('should handle fragmented SSE payloads across multiple chunks', async () => {
+      const chunks = ['data: {"to', 'ken":"Hello"}\n\n', 'data: {"done":true}\n\n']
 
       let chunkIndex = 0
       const mockReader = {

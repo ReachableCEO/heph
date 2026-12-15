@@ -2,18 +2,29 @@ import { useEffect } from 'react'
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
+import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { Layout } from '@/components/Layout'
 import { WorkspaceLayout } from '@/components/workspace/WorkspaceLayout'
 import { HomePage } from '@/pages/HomePage'
 import { ProjectsPage } from '@/pages/ProjectsPage'
 import { NewProjectPage } from '@/pages/NewProjectPage'
+import { ChatPage } from '@/pages/ChatPage'
 import { SpecViewerPage } from '@/pages/SpecViewerPage'
 import { SettingsPage } from '@/pages/SettingsPage'
 import { BlocksPage } from '@/pages/BlocksPage'
 import { AdminLogsPage } from '@/pages/AdminLogsPage'
+import { AdminUsersPage } from '@/pages/AdminUsersPage'
+import { AdminLLMsPage } from '@/pages/AdminLLMsPage'
+import { AdminBlocksPage } from '@/pages/AdminBlocksPage'
 import { LandingPage } from '@/pages/LandingPage'
 import { GalleryPage } from '@/pages/GalleryPage'
 import { GalleryDetailPage } from '@/pages/GalleryDetailPage'
+import { BlogPage } from '@/pages/BlogPage'
+import { BlogPostPage } from '@/pages/BlogPostPage'
+import { AdminBlogPage } from '@/pages/AdminBlogPage'
+import { AdminComponentsPage } from '@/pages/AdminComponentsPage'
+import { AdminLangGraphPage } from '@/pages/AdminLangGraphPage'
+import { AdminLoginsPage } from '@/pages/AdminLoginsPage'
 import {
   SpecStageView,
   PCBStageView,
@@ -23,6 +34,7 @@ import {
   FilesStageView,
 } from '@/pages/workspace'
 import { useAuthStore } from '@/stores/auth'
+import { DebugBreakpointModal } from '@/components/debug/DebugBreakpointModal'
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -38,6 +50,7 @@ function AuthenticatedApp() {
     <Routes>
       <Route path="/" element={<Layout />}>
         <Route index element={<HomePage />} />
+        <Route path="chat" element={<ChatPage />} />
         <Route path="projects" element={<ProjectsPage />} />
         <Route path="new" element={<NewProjectPage />} />
         {/* Workspace routes with stage tabs */}
@@ -54,6 +67,13 @@ function AuthenticatedApp() {
         <Route path="blocks" element={<BlocksPage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="admin/logs" element={<AdminLogsPage />} />
+        <Route path="admin/logins" element={<AdminLoginsPage />} />
+        <Route path="admin/users" element={<AdminUsersPage />} />
+        <Route path="admin/blocks" element={<AdminBlocksPage />} />
+        <Route path="admin/llms" element={<AdminLLMsPage />} />
+        <Route path="admin/blog" element={<AdminBlogPage />} />
+        <Route path="admin/langgraph" element={<AdminLangGraphPage />} />
+        <Route path="admin/components" element={<AdminComponentsPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>
@@ -69,7 +89,8 @@ function AppContent() {
   }, [checkAuth])
 
   // Public routes that don't require authentication
-  const isPublicRoute = location.pathname.startsWith('/gallery')
+  const isPublicRoute =
+    location.pathname.startsWith('/gallery') || location.pathname.startsWith('/blog')
 
   if (isLoading && !isPublicRoute) {
     return (
@@ -79,12 +100,15 @@ function AppContent() {
     )
   }
 
-  // Handle public routes (gallery) regardless of auth state
+  // Handle public routes (gallery, blog) regardless of auth state
   if (isPublicRoute) {
     return (
       <Routes>
         <Route path="/gallery" element={<GalleryPage />} />
         <Route path="/gallery/:id" element={<GalleryDetailPage />} />
+        <Route path="/blog" element={<BlogPage />} />
+        <Route path="/blog/:slug" element={<BlogPostPage />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     )
   }
@@ -98,10 +122,13 @@ function AppContent() {
 
 export default function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <AppContent />
-      </BrowserRouter>
-    </QueryClientProvider>
+    <ErrorBoundary>
+      <QueryClientProvider client={queryClient}>
+        <BrowserRouter>
+          <AppContent />
+          <DebugBreakpointModal />
+        </BrowserRouter>
+      </QueryClientProvider>
+    </ErrorBoundary>
   )
 }

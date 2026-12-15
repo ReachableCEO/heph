@@ -2,27 +2,23 @@ import type { Env } from '../../env'
 import { calculateCost } from './pricing'
 import { createLogger } from '../../lib/logger'
 import { convertToGeminiFormat } from '../../lib/gemini'
-
-interface PagesFunction<E> {
-  (context: {
-    request: Request
-    env: E
-    params: Record<string, string>
-    data: Record<string, unknown>
-  }): Promise<Response>
-}
-
-interface User {
-  id: string
-  username: string
-  displayName: string | null
-  isAdmin?: boolean
-}
-
-interface ChatMessage {
-  role: 'user' | 'assistant' | 'system'
-  content: string
-}
+import { getVertexAccessToken, getVertexUrl } from '../../lib/vertex-auth'
+import { getProviderModelDefaults, getProviderMode } from '../../lib/model-defaults'
+import { getSystemSettings } from '../../lib/system-settings'
+import {
+  assertProjectAccess,
+  ProjectAccessError,
+  resolveRequestedModel,
+} from '../../lib/llm-routing'
+import { OPENROUTER_API_URL, APP_URL } from '../../lib/config'
+import type {
+  PagesFunction,
+  User,
+  ChatMessage,
+  OpenAIMessage,
+  OpenAITextContent,
+  OpenAIImageContent,
+} from '../../lib/message-types'
 
 interface StreamRequest {
   messages: ChatMessage[]
@@ -30,6 +26,29 @@ interface StreamRequest {
   temperature?: number
   maxTokens?: number
   projectId?: string
+}
+
+function convertToOpenRouterFormat(messages: ChatMessage[]): OpenAIMessage[] {
+  return messages.map((msg) => {
+    if (typeof msg.content === 'string') {
+      return { role: msg.role === 'tool' ? 'assistant' : msg.role, content: msg.content }
+    }
+
+    const content: (OpenAITextContent | OpenAIImageContent)[] = msg.content.map((part) => {
+      if (part.type === 'image') {
+        return {
+          type: 'image_url',
+          image_url: { url: `data:${part.mimeType};base64,${part.data}` },
+        }
+      }
+      return {
+        type: 'text',
+        text: part.text,
+      }
+    })
+
+    return { role: msg.role === 'tool' ? 'assistant' : msg.role, content }
+  })
 }
 
 export const onRequestPost: PagesFunction<Env> = async (context) => {
@@ -40,11 +59,11 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
 
   try {
     const body = (await context.request.json()) as StreamRequest
-    const { messages, projectId } = body
+    const { messages } = body
 
     await logger.debug('llm', 'Stream request received', {
       messageCount: messages?.length,
-      projectId,
+      projectId: body.projectId,
       model: body.model,
     })
 
@@ -52,60 +71,64 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
       return Response.json({ error: 'Messages required' }, { status: 400 })
     }
 
+    let projectId: string | undefined
+    try {
+      projectId = await assertProjectAccess(env, user, body.projectId)
+    } catch (error) {
+      if (error instanceof ProjectAccessError) {
+        if (error.code === 'not_found') {
+          return Response.json({ error: 'Project not found' }, { status: 404 })
+        }
+        return Response.json({ error: 'Forbidden' }, { status: 403 })
+      }
+      throw error
+    }
+
     // Get settings
-    const settings = await env.DB.prepare(
-      'SELECT llm_provider, default_model, openrouter_api_key, gemini_api_key FROM system_settings WHERE id = 1'
-    ).first()
+    const settings = await getSystemSettings(env)
 
-    const provider = (settings?.llm_provider as string) || 'openrouter'
-    // Priority: request body > env var > database > hardcoded fallback
-    const model =
-      body.model ||
-      env.TEXT_MODEL_SLUG ||
-      (settings?.default_model as string) ||
-      'google/gemini-2.0-flash-001'
+    const provider = getProviderMode(env, (settings?.llm_provider as string) || null)
+    const defaults = getProviderModelDefaults(
+      env,
+      settings as { llm_provider?: string; default_model?: string }
+    )
+    const modelResolution = resolveRequestedModel(
+      body.model,
+      defaults.active,
+      'text',
+      user.isAdmin === true
+    )
+    const model = modelResolution.model
     const temperature = body.temperature ?? 0.7
-    const maxTokens = body.maxTokens ?? 4096
+    const maxTokens = body.maxTokens ?? 16384
 
-    let apiKey: string
+    if (modelResolution.wasOverridden) {
+      await logger.warn('llm', 'Non-admin requested disallowed model, using active default', {
+        requestedModel: modelResolution.requestedModel,
+        resolvedModel: model,
+      })
+    }
+
     let upstreamResponse: Response
 
-    if (provider === 'openrouter') {
-      apiKey = (settings?.openrouter_api_key as string) || env.OPENROUTER_API_KEY || ''
-      if (!apiKey) {
-        return Response.json({ error: 'OpenRouter API key not configured' }, { status: 500 })
+    if (provider === 'vertex') {
+      // Vertex AI streaming
+      if (!env.GCP_SERVICE_ACCOUNT_JSON) {
+        return Response.json({ error: 'Vertex service account not configured' }, { status: 500 })
       }
-
-      upstreamResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': 'https://phaestus.dev',
-          'X-Title': 'Phaestus',
-        },
-        body: JSON.stringify({
-          model,
-          messages,
-          temperature,
-          max_tokens: maxTokens,
-          stream: true,
-        }),
-      })
-    } else {
-      // Gemini streaming
-      apiKey = (settings?.gemini_api_key as string) || ''
-      if (!apiKey) {
-        return Response.json({ error: 'Gemini API key not configured' }, { status: 500 })
-      }
-
+      const accessToken = await getVertexAccessToken(env.GCP_SERVICE_ACCOUNT_JSON!)
+      const gcpProjectId = env.GCP_PROJECT_ID || 'phaestus-app-api'
+      const region = env.GCP_REGION || 'europe-west2'
       const contents = convertToGeminiFormat(messages)
 
       upstreamResponse = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?key=${apiKey}&alt=sse`,
+        getVertexUrl(gcpProjectId, region, model, 'streamGenerateContent') + '?alt=sse',
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
           body: JSON.stringify({
             contents,
             generationConfig: {
@@ -115,6 +138,32 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
           }),
         }
       )
+    } else if (provider === 'openrouter') {
+      const apiKey = env.OPENROUTER_API_KEY || ''
+      if (!apiKey) {
+        return Response.json({ error: 'OpenRouter API key not configured' }, { status: 500 })
+      }
+
+      const openRouterMessages = convertToOpenRouterFormat(messages)
+
+      upstreamResponse = await fetch(OPENROUTER_API_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': APP_URL,
+          'X-Title': 'Phaestus',
+        },
+        body: JSON.stringify({
+          model,
+          messages: openRouterMessages,
+          temperature,
+          max_tokens: maxTokens,
+          stream: true,
+        }),
+      })
+    } else {
+      return Response.json({ error: 'Unsupported LLM provider' }, { status: 500 })
     }
 
     if (!upstreamResponse.ok) {
@@ -130,7 +179,16 @@ export const onRequestPost: PagesFunction<Env> = async (context) => {
 
     // Process the stream in the background
     // Pass messages for token estimation
-    processStream(upstreamResponse.body!, writable, provider, env, user.id, projectId, model, messages)
+    void processStream(
+      upstreamResponse.body!,
+      writable,
+      provider,
+      env,
+      user.id,
+      projectId,
+      model,
+      messages
+    )
 
     return new Response(readable, {
       headers: {
@@ -161,38 +219,84 @@ async function processStream(
   const decoder = new TextDecoder()
 
   let fullContent = ''
+  let streamBuffer = ''
   const startTime = Date.now()
 
+  // Track usage data from stream (OpenRouter sends it in final message)
+  let streamUsage: {
+    promptTokens?: number
+    completionTokens?: number
+    totalCost?: number
+  } = {}
+
   try {
+    const processSsePayload = async (payload: string) => {
+      if (!payload || payload === '[DONE]') return
+
+      try {
+        const parsed = JSON.parse(payload)
+        let token = ''
+
+        if (provider === 'openrouter') {
+          token = parsed.choices?.[0]?.delta?.content || ''
+          if (parsed.usage) {
+            streamUsage = {
+              promptTokens: parsed.usage.prompt_tokens,
+              completionTokens: parsed.usage.completion_tokens,
+              totalCost: parsed.usage.total_cost,
+            }
+          }
+        } else {
+          token = parsed.candidates?.[0]?.content?.parts?.[0]?.text || ''
+          if (parsed.usageMetadata) {
+            streamUsage = {
+              promptTokens: parsed.usageMetadata.promptTokenCount,
+              completionTokens: parsed.usageMetadata.candidatesTokenCount,
+            }
+          }
+        }
+
+        if (token) {
+          fullContent += token
+          await writer.write(encoder.encode(`data: ${JSON.stringify({ token })}\n\n`))
+        }
+      } catch {
+        // Skip malformed JSON payloads from upstream SSE.
+      }
+    }
+
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
 
-      const chunk = decoder.decode(value, { stream: true })
-      const lines = chunk.split('\n').filter((line) => line.startsWith('data: '))
+      streamBuffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
 
-      for (const line of lines) {
-        const data = line.slice(6)
-        if (data === '[DONE]') continue
+      let eventBoundary = streamBuffer.indexOf('\n\n')
+      while (eventBoundary !== -1) {
+        const rawEvent = streamBuffer.slice(0, eventBoundary)
+        streamBuffer = streamBuffer.slice(eventBoundary + 2)
 
-        try {
-          const parsed = JSON.parse(data)
-          let token = ''
+        const payload = rawEvent
+          .split('\n')
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.replace(/^data:\s?/, ''))
+          .join('\n')
+          .trim()
 
-          if (provider === 'openrouter') {
-            token = parsed.choices?.[0]?.delta?.content || ''
-          } else {
-            token = parsed.candidates?.[0]?.content?.parts?.[0]?.text || ''
-          }
+        await processSsePayload(payload)
+        eventBoundary = streamBuffer.indexOf('\n\n')
+      }
+    }
 
-          if (token) {
-            fullContent += token
-            // Forward the SSE event
-            await writer.write(encoder.encode(`data: ${JSON.stringify({ token })}\n\n`))
-          }
-        } catch {
-          // Skip malformed JSON
-        }
+    if (streamBuffer.trim().length > 0) {
+      const fallbackPayloads = streamBuffer
+        .split('\n')
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.replace(/^data:\s?/, '').trim())
+        .filter((line) => line.length > 0)
+
+      for (const payload of fallbackPayloads) {
+        await processSsePayload(payload)
       }
     }
 
@@ -201,21 +305,22 @@ async function processStream(
       encoder.encode(`data: ${JSON.stringify({ done: true, content: fullContent })}\n\n`)
     )
 
-    // Log the request with estimated token counts
-    // Estimate: ~4 characters per token
+    // Use actual usage data if available, otherwise estimate
     const latencyMs = Date.now() - startTime
-    const estimatedCompletionTokens = Math.ceil(fullContent.length / 4)
-    const estimatedPromptTokens = Math.ceil(JSON.stringify(messages).length / 4)
+    const promptTokens = streamUsage.promptTokens ?? Math.ceil(JSON.stringify(messages).length / 4)
+    const completionTokens = streamUsage.completionTokens ?? Math.ceil(fullContent.length / 4)
+
     await logLlmRequest(
       env,
       userId,
       projectId,
       model,
-      estimatedPromptTokens,
-      estimatedCompletionTokens,
+      promptTokens,
+      completionTokens,
       latencyMs,
       'success',
-      null
+      null,
+      streamUsage.totalCost
     )
 
     // Log full conversation
@@ -226,14 +331,14 @@ async function processStream(
       messages,
       fullContent,
       model,
-      estimatedPromptTokens,
-      estimatedCompletionTokens,
+      promptTokens,
+      completionTokens,
       latencyMs,
       'success',
       null
     )
-  } catch (error) {
-    console.error('Stream processing error:', error)
+  } catch {
+    // Stream processing error - send error event to client
     await writer.write(encoder.encode(`data: ${JSON.stringify({ error: 'Stream error' })}\n\n`))
   } finally {
     await writer.close()
@@ -249,31 +354,37 @@ async function logLlmRequest(
   completionTokens: number,
   latencyMs: number,
   status: string,
-  errorMessage: string | null
+  errorMessage: string | null,
+  actualCostUsd?: number
 ) {
-  const id = crypto.randomUUID().replace(/-/g, '')
-  const costUsd = calculateCost(model, promptTokens, completionTokens)
+  try {
+    const id = crypto.randomUUID().replace(/-/g, '')
+    // Use actual cost from provider if available, otherwise estimate
+    const costUsd = actualCostUsd ?? calculateCost(model, promptTokens, completionTokens)
 
-  await env.DB.prepare(
+    await env.DB.prepare(
+      `
+      INSERT INTO llm_requests (id, user_id, project_id, model, prompt_tokens, completion_tokens, total_tokens, latency_ms, cost_usd, status, error_message, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
     `
-    INSERT INTO llm_requests (id, user_id, project_id, model, prompt_tokens, completion_tokens, total_tokens, latency_ms, cost_usd, status, error_message, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-  `
-  )
-    .bind(
-      id,
-      userId,
-      projectId || null,
-      model,
-      promptTokens,
-      completionTokens,
-      promptTokens + completionTokens,
-      latencyMs,
-      costUsd,
-      status,
-      errorMessage
     )
-    .run()
+      .bind(
+        id,
+        userId,
+        projectId || null,
+        model,
+        promptTokens,
+        completionTokens,
+        promptTokens + completionTokens,
+        latencyMs,
+        costUsd,
+        status,
+        errorMessage
+      )
+      .run()
+  } catch {
+    // Usage logging is best-effort and must not fail the request.
+  }
 }
 
 async function logConversation(
@@ -314,7 +425,7 @@ async function logConversation(
         errorMessage
       )
       .run()
-  } catch (err) {
-    console.error('Failed to log conversation:', err)
+  } catch {
+    // Silently fail - conversation logging is best-effort
   }
 }

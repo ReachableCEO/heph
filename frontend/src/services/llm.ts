@@ -4,29 +4,30 @@
  * All LLM requests go through /api/llm/* to keep API keys server-side
  */
 
+// Re-export shared types from central location
+export type {
+  ImageContent,
+  TextContent,
+  MessageContent,
+  ChatMessage,
+  ChatResponse,
+  StreamCallbacks,
+  ToolParameter,
+  ToolDefinition,
+  ToolCall,
+} from '../../functions/lib/message-types'
+
+import type {
+  ChatMessage,
+  ChatResponse,
+  StreamCallbacks,
+  ToolDefinition,
+  ToolCall,
+} from '../../functions/lib/message-types'
+
 // =============================================================================
-// MESSAGE CONTENT TYPES (for vision/multimodal support)
+// LLM Service Types (frontend-specific)
 // =============================================================================
-
-export interface ImageContent {
-  type: 'image'
-  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
-  data: string // base64 encoded
-}
-
-export interface TextContent {
-  type: 'text'
-  text: string
-}
-
-export type MessageContent = string | (TextContent | ImageContent)[]
-
-export interface ChatMessage {
-  role: 'user' | 'assistant' | 'system' | 'tool'
-  content: MessageContent
-  toolCalls?: ToolCall[]
-  toolCallId?: string
-}
 
 export interface ChatOptions {
   messages: ChatMessage[]
@@ -36,50 +37,9 @@ export interface ChatOptions {
   projectId?: string
 }
 
-export interface ChatResponse {
-  content: string
-  model: string
-  usage?: {
-    promptTokens: number
-    completionTokens: number
-    totalTokens: number
-  }
-}
-
-export interface StreamCallbacks {
-  onToken: (token: string) => void
-  onComplete: (response: ChatResponse) => void
-  onError: (error: Error) => void
-}
-
 // =============================================================================
-// TOOL CALLING TYPES
+// TOOL CALLING TYPES (frontend-specific extensions)
 // =============================================================================
-
-export interface ToolParameter {
-  type: 'string' | 'number' | 'boolean' | 'object' | 'array'
-  description: string
-  enum?: string[]
-  items?: { type: string; properties?: Record<string, ToolParameter>; required?: string[] }
-  properties?: Record<string, ToolParameter>
-  required?: string[]
-}
-
-export interface ToolDefinition {
-  name: string
-  description: string
-  parameters: {
-    type: 'object'
-    properties: Record<string, ToolParameter>
-    required?: string[]
-  }
-}
-
-export interface ToolCall {
-  id: string
-  name: string
-  arguments: Record<string, unknown>
-}
 
 export interface ToolChatOptions {
   messages: ChatMessage[]
@@ -212,19 +172,34 @@ class LLMService {
 
     const decoder = new TextDecoder()
     let fullContent = ''
+    let streamBuffer = ''
 
     try {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
 
-        const chunk = decoder.decode(value, { stream: true })
-        const lines = chunk.split('\n').filter((line) => line.startsWith('data: '))
+        streamBuffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
 
-        for (const line of lines) {
-          const data = line.slice(6)
+        let eventBoundary = streamBuffer.indexOf('\n\n')
+        while (eventBoundary !== -1) {
+          const rawEvent = streamBuffer.slice(0, eventBoundary)
+          streamBuffer = streamBuffer.slice(eventBoundary + 2)
+
+          const payload = rawEvent
+            .split('\n')
+            .filter((line) => line.startsWith('data:'))
+            .map((line) => line.replace(/^data:\s?/, ''))
+            .join('\n')
+            .trim()
+
+          if (!payload) {
+            eventBoundary = streamBuffer.indexOf('\n\n')
+            continue
+          }
+
           try {
-            const parsed = JSON.parse(data)
+            const parsed = JSON.parse(payload)
 
             if (parsed.token) {
               fullContent += parsed.token
@@ -244,7 +219,40 @@ class LLMService {
               return
             }
           } catch {
-            // Skip malformed JSON
+            // Skip malformed JSON payloads.
+          }
+
+          eventBoundary = streamBuffer.indexOf('\n\n')
+        }
+      }
+
+      if (streamBuffer.trim().length > 0) {
+        const fallbackPayloads = streamBuffer
+          .split('\n')
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.replace(/^data:\s?/, '').trim())
+          .filter((line) => line.length > 0)
+
+        for (const payload of fallbackPayloads) {
+          try {
+            const parsed = JSON.parse(payload)
+            if (parsed.token) {
+              fullContent += parsed.token
+              callbacks.onToken(parsed.token)
+            }
+            if (parsed.done) {
+              callbacks.onComplete({
+                content: parsed.content || fullContent,
+                model: options.model || 'unknown',
+              })
+              return
+            }
+            if (parsed.error) {
+              callbacks.onError(new Error(parsed.error))
+              return
+            }
+          } catch {
+            // Skip malformed JSON payloads.
           }
         }
       }
@@ -294,7 +302,9 @@ export async function fetchImageAsBase64(url: string): Promise<string> {
 /**
  * Get the MIME type from a URL or default to png
  */
-export function getMimeTypeFromUrl(url: string): 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' {
+export function getMimeTypeFromUrl(
+  url: string
+): 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' {
   const lowercaseUrl = url.toLowerCase()
   if (lowercaseUrl.includes('.jpg') || lowercaseUrl.includes('.jpeg')) {
     return 'image/jpeg'

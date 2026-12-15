@@ -1,5 +1,6 @@
 name = "phaestus"
 compatibility_date = "2025-01-01"
+compatibility_flags = ["nodejs_compat"]
 pages_build_output_dir = "dist"
 
 # D1 Database
@@ -15,3 +16,5 @@ bucket_name = "phaestus-assets"
 
 [vars]
 ENVIRONMENT = "development"
+# Note: KICAD_SERVICE_URL is set via secret for production
+# For local dev, add to .dev.vars: KICAD_SERVICE_URL=http://localhost:3001
